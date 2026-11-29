@@ -18,6 +18,7 @@ from websocket_feed import WebSocketFeed, build_callbacks
 from market_hours import MarketHours
 from mtf_filter import MultiTimeframeFilter
 from position_sizer import PositionSizer
+from frvp_lvn_engine import FRVPLVNEngine, fetch_and_calibrate_smartapi, create_default_calibrated_engine
 
 def display_economic_news():
     """
@@ -79,6 +80,11 @@ def run_simulation():
     )
     notifier.send_alert("LEVELS", levels_msg)
 
+    # ── FRVP & LVN Engine Calibration (Institutional SOP) ───────────
+    frvp_engine = create_default_calibrated_engine(symbol="NIFTY", current_price=nifty_price, bin_size=2.5)
+    print("\n" + frvp_engine.format_calibration_report() + "\n", flush=True)
+    notifier.send_alert("VOLUME PROFILE BENCHMARK", frvp_engine.format_calibration_report())
+
     print("[INFO] Simulated market stream running. Press Ctrl+C to exit.\n", flush=True)
 
     sim_time = datetime.now().replace(hour=10, minute=15, second=0)
@@ -133,6 +139,39 @@ def run_simulation():
             if sliced_alert:
                 notifier.send_alert("SLICED ORDER", sliced_alert["formatted_message"])
 
+            # Evaluate FRVP & LVN Orderflow Rejection Engine (Strict Waiting Rule)
+            lvn_signal = frvp_engine.on_tick(
+                timestamp=sim_time, price=nifty_price, volume=tick_vol,
+                side=side, whale_alert=last_whale_alert
+            )
+            if lvn_signal:
+                notifier.send_alert("A+ INSTITUTIONAL LVN SETUP", lvn_signal["formatted_message"])
+                logger.log_trade(
+                    symbol=lvn_signal["symbol"],
+                    direction=lvn_signal["direction"],
+                    setup_type=lvn_signal["grade"],
+                    score=lvn_signal["score"],
+                    entry=lvn_signal["entry"],
+                    sl=lvn_signal["stop_loss"],
+                    t1=lvn_signal["target_1"],
+                    t2=lvn_signal["target_2"],
+                    rr=lvn_signal["risk_reward"]
+                )
+
+            engaged = frvp_engine.engaged_lvn
+            lvn_state = None
+            if engaged:
+                lvn_state = {
+                    "is_at_lvn": True,
+                    "lvn_center": engaged.center_price,
+                    "poc": frvp_engine.profile.poc if frvp_engine.profile else nifty_price,
+                    "orderflow_confirmed": bool(lvn_signal),
+                    "confirmations": lvn_signal.get("confirmations", []) if lvn_signal else [],
+                    "stop_loss": lvn_signal.get("stop_loss") if lvn_signal else None,
+                    "target_1": lvn_signal.get("target_1") if lvn_signal else None,
+                    "target_2": lvn_signal.get("target_2") if lvn_signal else None,
+                }
+
             # Update Lead-Lag Monitor
             ll_state = lead_lag.update(nifty_price, n_state["vwap"], bn_price, bn_state["vwap"])
 
@@ -142,7 +181,8 @@ def run_simulation():
                 vwap_state=n_state, levels=levels,
                 whale_alert=last_whale_alert, lead_lag_state=ll_state,
                 timestamp=sim_time,
-                is_simulated=True
+                is_simulated=True,
+                lvn_state=lvn_state
             )
             if confluence_setup and confluence_setup["score"] >= ConfluenceEngine.MIN_A_PLUS_SCORE:
                 # Deliver A+ setup alert
@@ -278,7 +318,20 @@ def run_angel_live():
     mtf_filter = MultiTimeframeFilter(smart_api=client.smart_api)
     mtf_filter.start_background_tracker()
 
-    # ── STEP 4: Market Hours Check (NSE & MCX) ─────────────────────────────
+    # ── STEP 4: Calibrate FRVP & LVN Engines (Playbook SOP) ────────────────
+    print("\n[FRVP] Calibrating Fixed Range Volume Profiles (Anchor: Prev Session → 09:21 AM)...", flush=True)
+    frvp_engine_nifty = fetch_and_calibrate_smartapi(
+        smart_api=client.smart_api, symbol="NIFTY", exchange="NSE",
+        token=config.ANGEL_TOKENS["NIFTY_SPOT"]["token"], bin_size=2.5
+    )
+    frvp_engine_crude = fetch_and_calibrate_smartapi(
+        smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
+        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=2.0
+    )
+    print(frvp_engine_nifty.format_calibration_report(), flush=True)
+    notifier.send_alert("VOLUME PROFILE BENCHMARK", frvp_engine_nifty.format_calibration_report())
+
+    # ── STEP 5: Market Hours Check (NSE & MCX) ─────────────────────────────
     nse_phase = MarketHours.session_phase(exchange="NSE")
     mcx_phase = MarketHours.session_phase(exchange="MCX")
     nse_open  = MarketHours.is_market_open(exchange="NSE")
@@ -288,7 +341,7 @@ def run_angel_live():
     print(f"  • NSE (Equity / F&O): {nse_phase} ({'OPEN' if nse_open else 'CLOSED'})", flush=True)
     print(f"  • MCX (Commodities) : {mcx_phase} ({'OPEN' if mcx_open else 'CLOSED'})\n", flush=True)
 
-    # ── STEP 5: WebSocket real-time feed ───────────────────────────────────
+    # ── STEP 6: WebSocket real-time feed ───────────────────────────────────
     state_ref = {}
     callbacks = build_callbacks(
         vwap_tracker_nifty=nifty_vwap,
@@ -304,6 +357,8 @@ def run_angel_live():
         mtf_filter=mtf_filter,
         vwap_tracker_crude=crude_vwap,
         iceberg_detector_crude=crude_iceberg,
+        frvp_engine_nifty=frvp_engine_nifty,
+        frvp_engine_crude=frvp_engine_crude,
     )
     feed = WebSocketFeed(angel_client=client, callbacks=callbacks)
 

@@ -307,6 +307,8 @@ def build_callbacks(
     mtf_filter=None,
     vwap_tracker_crude=None,
     iceberg_detector_crude=None,
+    frvp_engine_nifty=None,
+    frvp_engine_crude=None,
 ) -> dict:
     """
     Returns a callbacks dict wired to all engine components.
@@ -336,6 +338,44 @@ def build_callbacks(
         n_state = vwap_tracker_nifty.update(tick["timestamp"], ltp, 1000)
         state_ref["nifty_vwap_state"] = n_state
 
+        # FRVP & LVN Orderflow evaluation
+        lvn_state = None
+        if frvp_engine_nifty:
+            lvn_signal = frvp_engine_nifty.on_tick(
+                timestamp=tick["timestamp"],
+                price=ltp,
+                volume=tick.get("volume", 1000),
+                side="BUY" if ltp >= state_ref.get("prev_nifty_price", ltp) else "SELL",
+                whale_alert=state_ref.get("last_whale")
+            )
+            state_ref["prev_nifty_price"] = ltp
+            if lvn_signal:
+                notifier.send_alert("A+ INSTITUTIONAL LVN SETUP", lvn_signal["formatted_message"])
+                logger_obj.log_trade(
+                    symbol=lvn_signal["symbol"],
+                    direction=lvn_signal["direction"],
+                    setup_type=lvn_signal["grade"],
+                    score=lvn_signal["score"],
+                    entry=lvn_signal["entry"],
+                    sl=lvn_signal["stop_loss"],
+                    t1=lvn_signal["target_1"],
+                    t2=lvn_signal["target_2"],
+                    rr=lvn_signal["risk_reward"]
+                )
+
+            engaged = frvp_engine_nifty.engaged_lvn
+            if engaged:
+                lvn_state = {
+                    "is_at_lvn": True,
+                    "lvn_center": engaged.center_price,
+                    "poc": frvp_engine_nifty.profile.poc if frvp_engine_nifty.profile else ltp,
+                    "orderflow_confirmed": bool(lvn_signal),
+                    "confirmations": lvn_signal.get("confirmations", []) if lvn_signal else [],
+                    "stop_loss": lvn_signal.get("stop_loss") if lvn_signal else None,
+                    "target_1": lvn_signal.get("target_1") if lvn_signal else None,
+                    "target_2": lvn_signal.get("target_2") if lvn_signal else None,
+                }
+
         # Lead-lag + confluence on each Nifty tick
         bn_ltp = state_ref["bn_ltp"]
         if bn_ltp > 0 and levels_ref:
@@ -356,7 +396,8 @@ def build_callbacks(
                 whale_alert=state_ref["last_whale"], lead_lag_state=ll_state,
                 timestamp=tick["timestamp"],
                 mtf_state=mtf_state,
-                is_simulated=False
+                is_simulated=False,
+                lvn_state=lvn_state
             )
             if confluence and confluence["score"] >= ConfluenceEngine.MIN_A_PLUS_SCORE:
                 notifier.send_alert("A+ INSTITUTIONAL SETUP", confluence["formatted_message"])
@@ -451,6 +492,30 @@ def build_callbacks(
             )
             for alert in resolved:
                 notifier.send_alert("CRUDE OIL WHALE ABSORPTION", alert["formatted_message"])
+
+        # FRVP & LVN Orderflow evaluation for MCX Crude Oil
+        if frvp_engine_crude:
+            side = "BUY" if ltp >= state_ref.get("prev_crude_price", ltp) else "SELL"
+            state_ref["prev_crude_price"] = ltp
+            crude_lvn_signal = frvp_engine_crude.on_tick(
+                timestamp=now,
+                price=ltp,
+                volume=inc_vol if inc_vol > 0 else 50,
+                side=side
+            )
+            if crude_lvn_signal:
+                notifier.send_alert("A+ INSTITUTIONAL LVN SETUP (CRUDE)", crude_lvn_signal["formatted_message"])
+                logger_obj.log_trade(
+                    symbol=crude_lvn_signal["symbol"],
+                    direction=crude_lvn_signal["direction"],
+                    setup_type=crude_lvn_signal["grade"],
+                    score=crude_lvn_signal["score"],
+                    entry=crude_lvn_signal["entry"],
+                    sl=crude_lvn_signal["stop_loss"],
+                    t1=crude_lvn_signal["target_1"],
+                    t2=crude_lvn_signal["target_2"],
+                    rr=crude_lvn_signal["risk_reward"]
+                )
 
         step = state_ref.get("crude_tick_count", 0) + 1
         state_ref["crude_tick_count"] = step

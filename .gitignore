@@ -3,3 +3,8 @@ venv/
 __pycache__/
 *.log
 *.zip
+course_videos/
+*.mkv
+*.mp4
+course_tree.json
+gdrive_page.html

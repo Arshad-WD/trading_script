@@ -147,12 +147,17 @@ def run_backtest(limit: Optional[int] = None, verbose: bool = False):
     from SmartApi.smartConnect import SmartConnect
     import pyotp
 
-    smart = SmartConnect(api_key=config.ANGEL_API_KEY)
-    totp  = pyotp.TOTP(config.ANGEL_TOTP_SECRET).now()
-    session = smart.generateSession(config.ANGEL_CLIENT_CODE, config.ANGEL_PIN, totp)
-    if session.get("status") is not True:
-        logger.error(f"Authentication failed: {session.get('message')}")
-        print("❌ Could not authenticate with Angel One. Check .env credentials.")
+    try:
+        smart = SmartConnect(api_key=config.ANGEL_API_KEY)
+        totp  = pyotp.TOTP(config.ANGEL_TOTP_SECRET).now()
+        session = smart.generateSession(config.ANGEL_CLIENT_CODE, config.ANGEL_PIN, totp)
+        if session.get("status") is not True:
+            logger.error(f"Authentication failed: {session.get('message')}")
+            print("❌ Could not authenticate with Angel One. Check .env credentials.")
+            return
+    except Exception as e:
+        logger.error(f"SmartAPI session connection error: {e}")
+        print("❌ Could not connect to Angel One SmartAPI (network offline or sandboxed).")
         return
 
     logger.info(f"Authenticated as {session['data'].get('name')}.")

@@ -27,7 +27,8 @@ class ConfluenceEngine:
                        timestamp: datetime | None = None,
                        cooldown_minutes: int = 3,
                        mtf_state: dict | None = None,
-                       is_simulated: bool = False) -> dict | None:
+                       is_simulated: bool = False,
+                       lvn_state: dict | None = None) -> dict | None:
         if timestamp is None:
             timestamp = datetime.now()
 
@@ -51,19 +52,38 @@ class ConfluenceEngine:
         lower_1sd = vwap_state.get("vwap_lower_1sd", current_price)
 
         # -------------------------------------------------------------
-        # 1. Key Level / Wall Proximity Check (25 Pts)
+        # 1. Key Level / LVN / Wall Proximity Check (25 Pts)
         # -------------------------------------------------------------
+        lvn_active = False
+        if lvn_state and lvn_state.get("is_at_lvn"):
+            lvn_active = True
+            lvn_center = lvn_state.get("lvn_center", current_price)
+            poc = lvn_state.get("poc", current_price)
+            score += 25
+            if current_price < poc:
+                direction = "LONG"
+                factors.append(f"At FRVP LVN Support ({lvn_center:.1f}) — Rejection bounce towards POC ({poc:.1f})")
+            else:
+                direction = "SHORT"
+                factors.append(f"At FRVP LVN Resistance ({lvn_center:.1f}) — Rejection sell towards POC ({poc:.1f})")
+
+            if lvn_state.get("orderflow_confirmed"):
+                score += 20
+                for conf in lvn_state.get("confirmations", []):
+                    factors.append(f"LVN Orderflow: {conf}")
+
         near_call_wall = call_wall > 0 and abs(current_price - call_wall) <= 25.0
         near_put_wall = put_wall > 0 and abs(current_price - put_wall) <= 25.0
 
-        if near_call_wall:
-            score += 25
-            direction = "SHORT"
-            factors.append(f"At Call Wall Resistance ({call_wall:,.0f})")
-        elif near_put_wall:
-            score += 25
-            direction = "LONG"
-            factors.append(f"At Put Wall Support ({put_wall:,.0f})")
+        if not lvn_active:
+            if near_call_wall:
+                score += 25
+                direction = "SHORT"
+                factors.append(f"At Call Wall Resistance ({call_wall:,.0f})")
+            elif near_put_wall:
+                score += 25
+                direction = "LONG"
+                factors.append(f"At Put Wall Support ({put_wall:,.0f})")
 
         # -------------------------------------------------------------
         # 2. Orderflow / Whale Absorption Check (25 Pts)
@@ -151,7 +171,11 @@ class ConfluenceEngine:
         # -------------------------------------------------------------
         # 7. Calculate Invalidation (Stop Loss) and Targets
         # -------------------------------------------------------------
-        if direction == "SHORT":
+        if lvn_state and lvn_state.get("stop_loss"):
+            sl_price = round(lvn_state["stop_loss"], 2)
+            target_1 = round(lvn_state["target_1"], 2)
+            target_2 = round(lvn_state["target_2"], 2)
+        elif direction == "SHORT":
             sl_price = round(max(current_price + 8.0, call_wall + 5.0 if near_call_wall else current_price + 10.0), 2)
             risk = sl_price - current_price
             target_1 = round(vwap if current_price > vwap else current_price - (risk * 2), 2)

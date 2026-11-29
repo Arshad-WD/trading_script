@@ -18,11 +18,12 @@ from websocket_feed import WebSocketFeed, build_callbacks
 from market_hours import MarketHours
 from mtf_filter import MultiTimeframeFilter
 from position_sizer import PositionSizer
-from frvp_lvn_engine import FRVPLVNEngine, fetch_and_calibrate_smartapi, create_default_calibrated_engine
+from frvp_lvn_engine import FRVPLVNEngine, fetch_and_calibrate_smartapi, fetch_and_calibrate_btc, create_default_calibrated_engine
 
-def display_economic_news():
+def display_economic_news() -> list:
     """
     Fetches and displays upcoming high-impact economic news from ForexFactory.
+    Returns events list so execution can avoid slippage windows (+/- 15 mins).
     """
     cal = ForexFactoryCalendar()
     events = cal.get_upcoming_high_impact(hours_ahead=48)
@@ -31,6 +32,7 @@ def display_economic_news():
         for e in events[:4]:
             print(f"   ⚡ {e['country']} | {e['title']} | Forecast: {e['forecast']} | Time: {e['time_ist']}")
         print()
+    return events
 
 def run_simulation():
     """
@@ -216,7 +218,7 @@ def run_simulation():
     except KeyboardInterrupt:
         print("\n[INFO] Simulation stopped by user.", flush=True)
 
-def run_angel_live():
+def run_angel_live(with_btc: bool = False):
     """
     Connects to Angel One SmartAPI with:
       - Auto-rollover Nifty & MCX Crude Oil Futures tokens (instrument_manager)
@@ -234,7 +236,10 @@ def run_angel_live():
         return
 
     print(f"[SUCCESS] Connected to Angel One! User: {client.user_profile.get('name')}", flush=True)
-    display_economic_news()
+    news_events = display_economic_news()
+
+    def _is_news_caution(_now: datetime) -> bool:
+        return any(abs(ev.get("diff_minutes", 999)) <= 15 for ev in news_events)
 
     # ── STEP 1: Auto-rollover Futures tokens (Nifty + MCX Crude Oil) ───────
     resolved_tokens = update_config_tokens(smart_api=client.smart_api)
@@ -314,22 +319,33 @@ def run_angel_live():
     _oc_thread = threading.Thread(target=_oc_sync_loop, daemon=True, name="OptionChainSync")
     _oc_thread.start()
 
-    # ── STEP 3: Multi-Timeframe (15M) Trend Filter ─────────────────────────
-    mtf_filter = MultiTimeframeFilter(smart_api=client.smart_api)
+    # ── STEP 3: Multi-Timeframe (15M) Trend Filters (Nifty + Crude) ────────
+    mtf_filter = MultiTimeframeFilter(
+        smart_api=client.smart_api, symbol="NIFTY",
+        token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], exchange="NFO"
+    )
     mtf_filter.start_background_tracker()
 
-    # ── STEP 4: Calibrate FRVP & LVN Engines (Playbook SOP) ────────────────
+    mtf_filter_crude = MultiTimeframeFilter(
+        smart_api=client.smart_api, symbol="CRUDEOIL",
+        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], exchange="MCX"
+    )
+    mtf_filter_crude.start_background_tracker()
+
+    # ── STEP 4: Calibrate FRVP & LVN Engines on Real Futures Volume ────────
     print("\n[FRVP] Calibrating Fixed Range Volume Profiles (Anchor: Prev Session → 09:21 AM)...", flush=True)
     frvp_engine_nifty = fetch_and_calibrate_smartapi(
-        smart_api=client.smart_api, symbol="NIFTY", exchange="NSE",
-        token=config.ANGEL_TOKENS["NIFTY_SPOT"]["token"], bin_size=2.5
+        smart_api=client.smart_api, symbol="NIFTY", exchange="NFO",
+        token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5
     )
     frvp_engine_crude = fetch_and_calibrate_smartapi(
         smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
-        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=2.0
+        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0
     )
     print(frvp_engine_nifty.format_calibration_report(), flush=True)
-    notifier.send_alert("VOLUME PROFILE BENCHMARK", frvp_engine_nifty.format_calibration_report())
+    print(frvp_engine_crude.format_calibration_report(), flush=True)
+    notifier.send_alert("VOLUME PROFILE BENCHMARK (NIFTY)", frvp_engine_nifty.format_calibration_report())
+    notifier.send_alert("VOLUME PROFILE BENCHMARK (CRUDE)", frvp_engine_crude.format_calibration_report())
 
     # ── STEP 5: Market Hours Check (NSE & MCX) ─────────────────────────────
     nse_phase = MarketHours.session_phase(exchange="NSE")
@@ -359,6 +375,8 @@ def run_angel_live():
         iceberg_detector_crude=crude_iceberg,
         frvp_engine_nifty=frvp_engine_nifty,
         frvp_engine_crude=frvp_engine_crude,
+        mtf_filter_crude=mtf_filter_crude,
+        news_caution_fn=_is_news_caution,
     )
     feed = WebSocketFeed(angel_client=client, callbacks=callbacks)
 
@@ -372,6 +390,8 @@ def run_angel_live():
         f"Live Ticks Streaming Active!"
     ))
 
+    btc_feed = start_btc_stream_worker(notifier, sig_logger) if with_btc else None
+
     try:
         feed.start()
         # Main thread stays alive — WebSocket runs in its daemon thread
@@ -380,7 +400,94 @@ def run_angel_live():
     except KeyboardInterrupt:
         print("\n[INFO] Stopping…", flush=True)
         feed.stop()
+        if btc_feed:
+            btc_feed.stop()
         print("[INFO] WebSocket feed stopped. Goodbye.", flush=True)
+
+
+def start_btc_stream_worker(notifier, sig_logger):
+    """Starts 24/7 zero-auth Binance BTCUSDT WebSocket L2 + FRVP engine in a background thread."""
+    from btc_client import BTCWebSocketFeed
+    from dom_analyzer import DOMOrderBookAnalyzer
+
+    btc_frvp = fetch_and_calibrate_btc(symbol="BTCUSDT", bin_size=150.0, footprint_bin_size=25.0)
+    btc_dom = DOMOrderBookAnalyzer(symbol="BTCUSDT", min_wall_qty=2.0)
+    btc_vwap = VWAPTracker("BTCUSDT")
+    btc_iceberg = IcebergAbsorptionDetector(
+        volume_threshold=config.ASSET_CONFIGS["BTCUSDT"]["whale_volume"],
+        price_tolerance_points=config.ASSET_CONFIGS["BTCUSDT"]["absorption_points"],
+        window_seconds=20,
+    )
+    print(btc_frvp.format_calibration_report(), flush=True)
+    notifier.send_alert("VOLUME PROFILE BENCHMARK (BTCUSDT)", btc_frvp.format_calibration_report())
+
+    btc_state = {"count": 0, "last_whale": None}
+
+    def on_btc_trade(tick: dict):
+        ltp = tick["ltp"]
+        vol = tick["volume"]
+        now = tick["timestamp"]
+        if ltp <= 0:
+            return
+        btc_vwap.update(now, ltp, max(1, int(vol * 100)))
+        dom_state = btc_dom.analyze(
+            timestamp=now, ltp=ltp, inc_vol=vol,
+            best_5_buy=tick.get("best_5_buy"), best_5_sell=tick.get("best_5_sell"),
+            total_buy_qty=tick.get("total_buy_qty", 0), total_sell_qty=tick.get("total_sell_qty", 0),
+        )
+        side = tick.get("side") or dom_state["side"]
+
+        resolved = btc_iceberg.on_tick(
+            timestamp=now, price=ltp, incremental_volume=vol,
+            side=side, symbol="BINANCE:BTCUSDT",
+        )
+        for a in resolved:
+            btc_state["last_whale"] = a
+            notifier.send_alert("BTC WHALE ABSORPTION", a["formatted_message"])
+
+        sig = btc_frvp.on_tick(
+            timestamp=now, price=ltp, volume=vol, side=side,
+            whale_alert=btc_state.get("last_whale"), dom_state=dom_state,
+        )
+        if sig:
+            notifier.send_alert("A+ INSTITUTIONAL LVN SETUP (BTCUSDT)", sig["formatted_message"])
+            sig_logger.log_trade(
+                symbol=sig["symbol"], direction=sig["direction"],
+                setup_type=sig["grade"], score=sig["score"],
+                entry=sig["entry"], sl=sig["stop_loss"],
+                t1=sig["target_1"], t2=sig["target_2"], rr=sig["risk_reward"],
+            )
+            btc_state["last_whale"] = None
+
+        btc_state["count"] += 1
+        if btc_state["count"] % 40 == 1:
+            print(
+                f"[{now.strftime('%H:%M:%S')}] [BTCUSDT] LTP: ${ltp:,.2f} | "
+                f"Side: {side} | DOM: {dom_state['dom_bias']} | State: {btc_frvp.current_state}",
+                flush=True
+            )
+
+    btc_feed = BTCWebSocketFeed(on_trade_cb=on_btc_trade, symbol="btcusdt")
+    btc_feed.start()
+    return btc_feed
+
+
+def run_btc_live():
+    """Standalone 24/7 BTCUSDT live orderflow engine (Zero broker API keys required)."""
+    print("\n" + "="*65, flush=True)
+    print("   CONNECTING TO 24/7 BTCUSDT LIVE ORDERFLOW (BINANCE PUBLIC)", flush=True)
+    print("="*65 + "\n", flush=True)
+    notifier = TelegramNotifier()
+    sig_logger = SignalLogger()
+    btc_feed = start_btc_stream_worker(notifier, sig_logger)
+    notifier.send_alert("SYSTEM", "🚀 BTCUSDT 24/7 Live Orderflow Engine ACTIVE (L2 DOM + FRVP + Taker Delta)")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\n[INFO] Stopping BTC feed…", flush=True)
+        btc_feed.stop()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Institutional Orderflow & Lead-Lag Trading Engine")
@@ -388,7 +495,8 @@ if __name__ == "__main__":
     parser.add_argument("--backtest",  action="store_true", help="Run backtester on signals_history.csv")
     parser.add_argument("--last",      type=int, default=None, help="(backtest) Only last N signals")
     parser.add_argument("--show-trades", action="store_true",  help="(backtest) Verbose per-trade output")
-    parser.add_argument("--broker",    choices=["angel", "dhan"], default="angel", help="Broker to use (default: angel)")
+    parser.add_argument("--broker",    choices=["angel", "binance", "dhan"], default="angel", help="Broker/Feed (angel, binance for 24/7 BTC, dhan)")
+    parser.add_argument("--with-btc",  action="store_true", help="Run 24/7 BTCUSDT stream alongside Angel One")
     args = parser.parse_args()
 
     if args.backtest:
@@ -396,7 +504,9 @@ if __name__ == "__main__":
         run_backtest(limit=args.last, verbose=args.show_trades)
     elif args.simulate:
         run_simulation()
+    elif args.broker == "binance":
+        run_btc_live()
     elif args.broker == "angel":
-        run_angel_live()
+        run_angel_live(with_btc=args.with_btc)
     elif args.broker == "dhan":
         run_simulation()

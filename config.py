@@ -56,5 +56,12 @@ ASSET_CONFIGS = {
         "sl_points": 15.0,          # Standard intraday SL: 15 points
         "lot_size": 100,            # 100 barrels per lot
         "exchange": "MCX"
+    },
+    "BTCUSDT": {
+        "whale_volume": 15,         # 15 BTC (~$880k+ sweep/block)
+        "absorption_points": 120.0, # ~$120 tight range during absorption
+        "sl_points": 450.0,         # Structural SL (~0.75% of price / outer LVN)
+        "lot_size": 1,              # 1 BTC spot / futures unit
+        "exchange": "BINANCE"
     }
 }

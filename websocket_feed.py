@@ -249,20 +249,24 @@ class WebSocketFeed:
 
             token = str(data.get("token", data.get("tk", "")))
 
-            # Normalize prices (paise → rupees)
+            # Normalize prices (paise → rupees) + extract Level-2 DOM Depth (SNAP_QUOTE)
             tick = {
-                "token":      token,
-                "instrument": self._token_map.get(token, "UNKNOWN"),
-                "timestamp":  datetime.now(),
-                "ltp":        data.get("last_traded_price", data.get("lp", 0)) / 100,
-                "open":       data.get("open_price_of_the_day",  data.get("op", 0)) / 100,
-                "high":       data.get("high_price_of_the_day",  data.get("h",  0)) / 100,
-                "low":        data.get("low_price_of_the_day",   data.get("lo", 0)) / 100,
-                "close":      data.get("close_price",            data.get("c",  0)) / 100,
-                "volume":     data.get("volume_trade_for_the_day", data.get("v", 0)),
-                "oi":         data.get("open_interest",           data.get("oi", 0)),
-                "avg_price":  data.get("average_trade_price",     data.get("ap", 0)) / 100,
-                "raw":        data,
+                "token":          token,
+                "instrument":     self._token_map.get(token, "UNKNOWN"),
+                "timestamp":      datetime.now(),
+                "ltp":            data.get("last_traded_price", data.get("lp", 0)) / 100,
+                "open":           data.get("open_price_of_the_day",  data.get("op", 0)) / 100,
+                "high":           data.get("high_price_of_the_day",  data.get("h",  0)) / 100,
+                "low":            data.get("low_price_of_the_day",   data.get("lo", 0)) / 100,
+                "close":          data.get("close_price",            data.get("c",  0)) / 100,
+                "volume":         int(data.get("volume_trade_for_the_day", data.get("v", 0)) or 0),
+                "oi":             int(data.get("open_interest",           data.get("oi", 0)) or 0),
+                "avg_price":      data.get("average_trade_price",     data.get("ap", 0)) / 100,
+                "best_5_buy":     data.get("best_5_buy_data", []),
+                "best_5_sell":    data.get("best_5_sell_data", []),
+                "total_buy_qty":  int(data.get("total_buy_quantity", 0) or 0),
+                "total_sell_qty": int(data.get("total_sell_quantity", 0) or 0),
+                "raw":            data,
             }
 
             # Route to instrument-specific callbacks
@@ -309,19 +313,28 @@ def build_callbacks(
     iceberg_detector_crude=None,
     frvp_engine_nifty=None,
     frvp_engine_crude=None,
+    mtf_filter_crude=None,
+    news_caution_fn=None,
 ) -> dict:
     """
     Returns a callbacks dict wired to all engine components.
-    levels_ref  : mutable dict updated by OptionChainFetcher — passed by reference
-    state_ref   : mutable dict for cross-tick state (prev_vol, prev_oi, etc.)
-    mtf_filter  : MultiTimeframeFilter instance for higher timeframe (15M) bias
+    Fixes Gap 1 & Live Orderflow Pipeline:
+      - Routes real NIFTY_FUT incremental volume + L2 DOM + Quote-Rule side to FRVP & Iceberg
+      - Runs Level-2 DOM wall/spoof & Tape Speed analysis on every Futures & Crude tick
+      - Unifies FRVP + Confluence alerts without Spot/Futures duplicate spam
     """
     from confluence_engine import ConfluenceEngine
+    from dom_analyzer import DOMOrderBookAnalyzer
+
+    dom_nifty = DOMOrderBookAnalyzer(symbol="NIFTY_FUT", min_wall_qty=500)
+    dom_crude = DOMOrderBookAnalyzer(symbol="CRUDEOIL_FUT", min_wall_qty=100)
 
     state_ref.setdefault("prev_fut_vol",   0)
     state_ref.setdefault("prev_fut_oi",    0)
     state_ref.setdefault("prev_fut_price", 0.0)
     state_ref.setdefault("last_whale",     None)
+    state_ref.setdefault("last_crude_whale", None)
+    state_ref.setdefault("last_ll_state",  {})
     state_ref.setdefault("nifty_ltp",      0.0)
     state_ref.setdefault("bn_ltp",         0.0)
     state_ref.setdefault("nifty_vwap_state", {})
@@ -330,56 +343,34 @@ def build_callbacks(
     state_ref.setdefault("prev_crude_vol", 0)
     state_ref.setdefault("crude_tick_count", 0)
 
+    def _dispatch_setup(setup: dict, title: str):
+        notifier.send_alert(title, setup["formatted_message"])
+        logger_obj.log_trade(
+            symbol=setup["symbol"],
+            direction=setup["direction"],
+            setup_type=setup.get("grade", setup.get("setup_type", "A+")),
+            score=setup["score"],
+            entry=setup["entry"],
+            sl=setup["stop_loss"],
+            t1=setup["target_1"],
+            t2=setup["target_2"],
+            rr=setup["risk_reward"]
+        )
+
     def on_nifty_tick(tick: dict):
+        """Spot Nifty index tick: tracks Lead-Lag divergence against BankNifty."""
         ltp = tick["ltp"]
         if ltp <= 0:
             return
         state_ref["nifty_ltp"] = ltp
-        n_state = vwap_tracker_nifty.update(tick["timestamp"], ltp, 1000)
-        state_ref["nifty_vwap_state"] = n_state
+        n_vwap = state_ref["nifty_vwap_state"].get("vwap", ltp)
 
-        # FRVP & LVN Orderflow evaluation
-        lvn_state = None
-        if frvp_engine_nifty:
-            lvn_signal = frvp_engine_nifty.on_tick(
-                timestamp=tick["timestamp"],
-                price=ltp,
-                volume=tick.get("volume", 1000),
-                side="BUY" if ltp >= state_ref.get("prev_nifty_price", ltp) else "SELL",
-                whale_alert=state_ref.get("last_whale")
-            )
-            state_ref["prev_nifty_price"] = ltp
-            if lvn_signal:
-                notifier.send_alert("A+ INSTITUTIONAL LVN SETUP", lvn_signal["formatted_message"])
-                logger_obj.log_trade(
-                    symbol=lvn_signal["symbol"],
-                    direction=lvn_signal["direction"],
-                    setup_type=lvn_signal["grade"],
-                    score=lvn_signal["score"],
-                    entry=lvn_signal["entry"],
-                    sl=lvn_signal["stop_loss"],
-                    t1=lvn_signal["target_1"],
-                    t2=lvn_signal["target_2"],
-                    rr=lvn_signal["risk_reward"]
-                )
-
-            engaged = frvp_engine_nifty.engaged_lvn
-            if engaged:
-                lvn_state = {
-                    "is_at_lvn": True,
-                    "lvn_center": engaged.center_price,
-                    "poc": frvp_engine_nifty.profile.poc if frvp_engine_nifty.profile else ltp,
-                    "orderflow_confirmed": bool(lvn_signal),
-                    "confirmations": lvn_signal.get("confirmations", []) if lvn_signal else [],
-                    "stop_loss": lvn_signal.get("stop_loss") if lvn_signal else None,
-                    "target_1": lvn_signal.get("target_1") if lvn_signal else None,
-                    "target_2": lvn_signal.get("target_2") if lvn_signal else None,
-                }
-
-        # Lead-lag + confluence on each Nifty tick
         bn_ltp = state_ref["bn_ltp"]
-        if bn_ltp > 0 and levels_ref:
-            ll_state = lead_lag_monitor.update(ltp, n_state["vwap"], bn_ltp, state_ref["bn_vwap_state"].get("vwap", 0))
+        if bn_ltp > 0:
+            ll_state = lead_lag_monitor.update(
+                ltp, n_vwap, bn_ltp, state_ref["bn_vwap_state"].get("vwap", 0)
+            )
+            state_ref["last_ll_state"] = ll_state
             if ll_state["banknifty_leads"] and ll_state["signal"] in ("BANKNIFTY_LEADING_BULLISH", "BANKNIFTY_LEADING_BEARISH"):
                 msg = (
                     f"Signal: {ll_state['signal']}\n"
@@ -388,31 +379,6 @@ def build_callbacks(
                     f"Action: {ll_state['action_recommendation']}"
                 )
                 notifier.send_alert("LIVE LEAD-LAG SIGNAL", msg)
-
-            mtf_state = mtf_filter.get_bias() if mtf_filter else None
-            confluence = ConfluenceEngine.evaluate_setup(
-                current_price=ltp, symbol="NIFTY",
-                vwap_state=n_state, levels=levels_ref,
-                whale_alert=state_ref["last_whale"], lead_lag_state=ll_state,
-                timestamp=tick["timestamp"],
-                mtf_state=mtf_state,
-                is_simulated=False,
-                lvn_state=lvn_state
-            )
-            if confluence and confluence["score"] >= ConfluenceEngine.MIN_A_PLUS_SCORE:
-                notifier.send_alert("A+ INSTITUTIONAL SETUP", confluence["formatted_message"])
-                logger_obj.log_trade(
-                    symbol=confluence["symbol"],
-                    direction=confluence["direction"],
-                    setup_type=confluence["grade"],
-                    score=confluence["score"],
-                    entry=confluence["entry"],
-                    sl=confluence["stop_loss"],
-                    t1=confluence["target_1"],
-                    t2=confluence["target_2"],
-                    rr=confluence["risk_reward"]
-                )
-                state_ref["last_whale"] = None
 
     def on_bn_tick(tick: dict):
         ltp = tick["ltp"]
@@ -423,19 +389,41 @@ def build_callbacks(
         state_ref["bn_vwap_state"] = b_state
 
     def on_futures_tick(tick: dict):
+        """Nifty Futures tick: Real Volume, Real OI, L2 DOM, Footprint, Iceberg & FRVP."""
         fut_ltp = tick["ltp"]
         fut_vol = tick["volume"]
         fut_oi  = tick["oi"]
         if fut_ltp <= 0:
             return
 
+        now        = tick["timestamp"]
         prev_vol   = state_ref["prev_fut_vol"]
         prev_oi    = state_ref["prev_fut_oi"]
         prev_price = state_ref["prev_fut_price"]
 
-        # Incremental volume guard
+        # Exact incremental traded volume guard
         inc_vol = (fut_vol - prev_vol) if (prev_vol > 0 and fut_vol >= prev_vol) else 0
         state_ref["prev_fut_vol"] = fut_vol
+
+        # Update real Futures VWAP
+        if inc_vol > 0 or not state_ref["nifty_vwap_state"]:
+            v_add = inc_vol if inc_vol > 0 else 1
+            n_state = vwap_tracker_nifty.update(now, fut_ltp, v_add)
+            state_ref["nifty_vwap_state"] = n_state
+        else:
+            n_state = state_ref["nifty_vwap_state"]
+
+        # Analyze Level-2 DOM & Quote-Rule Side
+        dom_state = dom_nifty.analyze(
+            timestamp=now,
+            ltp=fut_ltp,
+            inc_vol=inc_vol,
+            best_5_buy=tick.get("best_5_buy"),
+            best_5_sell=tick.get("best_5_sell"),
+            total_buy_qty=tick.get("total_buy_qty", 0),
+            total_sell_qty=tick.get("total_sell_qty", 0),
+        )
+        side = dom_state["side"]
 
         # OI build-up classification
         if fut_oi != prev_oi and prev_oi > 0 and prev_price > 0:
@@ -449,17 +437,75 @@ def build_callbacks(
             state_ref["prev_fut_oi"] = fut_oi
         state_ref["prev_fut_price"] = fut_ltp
 
-        # Whale / iceberg detection
+        # Whale / Iceberg + Sliced Order detection (with real Quote-Rule side!)
         if inc_vol > 0 and levels_ref:
             resolved = iceberg_detector.on_tick(
-                timestamp=tick["timestamp"], price=fut_ltp,
-                incremental_volume=inc_vol, symbol="NSE:NIFTY-I",
+                timestamp=now, price=fut_ltp,
+                incremental_volume=inc_vol, side=side,
+                symbol="NSE:NIFTY-I",
                 call_wall=levels_ref.get("call_wall", 0),
                 put_wall=levels_ref.get("put_wall", 0)
             )
             for alert in resolved:
                 state_ref["last_whale"] = alert
                 notifier.send_alert("WHALE ORDER ABSORPTION", alert["formatted_message"])
+
+            sliced_alert = iceberg_detector.check_sliced_order(symbol="NSE:NIFTY-I")
+            if sliced_alert:
+                notifier.send_alert("SLICED ICEBERG ORDER", sliced_alert["formatted_message"])
+
+        # FRVP & LVN Orderflow Evaluation (Continuous background data + Execution at LVN/VA)
+        mtf_state = mtf_filter.get_bias() if mtf_filter else None
+        lvn_signal = None
+        lvn_state = None
+        if frvp_engine_nifty:
+            lvn_signal = frvp_engine_nifty.on_tick(
+                timestamp=now,
+                price=fut_ltp,
+                volume=inc_vol,
+                side=side,
+                whale_alert=state_ref.get("last_whale"),
+                dom_state=dom_state,
+                mtf_state=mtf_state,
+                levels=levels_ref,
+            )
+            if lvn_signal:
+                _dispatch_setup(lvn_signal, "A+ INSTITUTIONAL LVN SETUP (NIFTY FUT)")
+                state_ref["last_whale"] = None
+
+            engaged = frvp_engine_nifty.engaged_lvn
+            if engaged:
+                lvn_state = {
+                    "is_at_lvn": True,
+                    "lvn_center": engaged.center_price,
+                    "poc": frvp_engine_nifty.profile.poc if frvp_engine_nifty.profile else fut_ltp,
+                    "direction": lvn_signal.get("direction") if lvn_signal else ("LONG" if engaged.role == "SUPPORT" else "SHORT"),
+                    "setup_type": lvn_signal.get("setup_type", "LVN_ENGAGED") if lvn_signal else engaged.role,
+                    "orderflow_confirmed": bool(lvn_signal),
+                    "confirmations": lvn_signal.get("confirmations", []) if lvn_signal else [],
+                    "stop_loss": lvn_signal.get("stop_loss") if lvn_signal else None,
+                    "target_1": lvn_signal.get("target_1") if lvn_signal else None,
+                    "target_2": lvn_signal.get("target_2") if lvn_signal else None,
+                }
+
+        # Unified Macro Confluence Evaluation (when not already dispatched by FRVP on this tick)
+        if not lvn_signal and levels_ref and inc_vol > 0:
+            news_caution = news_caution_fn(now) if news_caution_fn else False
+            confluence = ConfluenceEngine.evaluate_setup(
+                current_price=fut_ltp, symbol="NIFTY",
+                vwap_state=n_state, levels=levels_ref,
+                whale_alert=state_ref.get("last_whale"),
+                lead_lag_state=state_ref.get("last_ll_state", {}),
+                timestamp=now,
+                mtf_state=mtf_state,
+                is_simulated=False,
+                lvn_state=lvn_state,
+                dom_state=dom_state,
+                news_caution=news_caution,
+            )
+            if confluence and confluence["score"] >= ConfluenceEngine.MIN_A_PLUS_SCORE:
+                _dispatch_setup(confluence, "A+ INSTITUTIONAL SETUP (NIFTY)")
+                state_ref["last_whale"] = None
 
     def on_crude_tick(tick: dict):
         ltp = tick["ltp"]
@@ -475,60 +521,75 @@ def build_callbacks(
         state_ref["crude_vwap"] = vwap
 
         now = tick["timestamp"]
-        c_state = vwap_tracker_crude.update(now, ltp, 100) if vwap_tracker_crude else {"vwap": vwap or ltp}
-
         prev_vol = state_ref.get("prev_crude_vol", 0)
         inc_vol  = (vol - prev_vol) if (prev_vol > 0 and vol >= prev_vol) else 0
         state_ref["prev_crude_vol"] = vol
 
-        # Whale / Iceberg absorption check for Crude Oil
+        c_state = (
+            vwap_tracker_crude.update(now, ltp, inc_vol if inc_vol > 0 else 1)
+            if vwap_tracker_crude else {"vwap": vwap or ltp, "vwap_upper_1sd": ltp, "vwap_lower_1sd": ltp}
+        )
+
+        # Level-2 DOM & Quote-Rule Side for Crude Oil
+        dom_state = dom_crude.analyze(
+            timestamp=now,
+            ltp=ltp,
+            inc_vol=inc_vol,
+            best_5_buy=tick.get("best_5_buy"),
+            best_5_sell=tick.get("best_5_sell"),
+            total_buy_qty=tick.get("total_buy_qty", 0),
+            total_sell_qty=tick.get("total_sell_qty", 0),
+        )
+        side = dom_state["side"]
+
+        # Whale / Iceberg + Sliced Order detection for Crude Oil
+        call_wall = round(ltp / 50) * 50 + 50
+        put_wall  = round(ltp / 50) * 50 - 50
         if inc_vol > 0 and iceberg_detector_crude:
-            call_wall = round(ltp / 50) * 50 + 50
-            put_wall  = round(ltp / 50) * 50 - 50
             resolved = iceberg_detector_crude.on_tick(
                 timestamp=now, price=ltp,
-                incremental_volume=inc_vol, symbol="MCX:CRUDEOIL",
+                incremental_volume=inc_vol, side=side,
+                symbol="MCX:CRUDEOIL",
                 call_wall=call_wall, put_wall=put_wall
             )
             for alert in resolved:
+                state_ref["last_crude_whale"] = alert
                 notifier.send_alert("CRUDE OIL WHALE ABSORPTION", alert["formatted_message"])
 
+            sliced_alert = iceberg_detector_crude.check_sliced_order(symbol="MCX:CRUDEOIL")
+            if sliced_alert:
+                notifier.send_alert("CRUDE OIL SLICED ICEBERG", sliced_alert["formatted_message"])
+
         # FRVP & LVN Orderflow evaluation for MCX Crude Oil
+        mtf_crude_state = mtf_filter_crude.get_bias() if mtf_filter_crude else None
+        crude_lvn_signal = None
         if frvp_engine_crude:
-            side = "BUY" if ltp >= state_ref.get("prev_crude_price", ltp) else "SELL"
-            state_ref["prev_crude_price"] = ltp
             crude_lvn_signal = frvp_engine_crude.on_tick(
                 timestamp=now,
                 price=ltp,
-                volume=inc_vol if inc_vol > 0 else 50,
-                side=side
+                volume=inc_vol,
+                side=side,
+                whale_alert=state_ref.get("last_crude_whale"),
+                dom_state=dom_state,
+                mtf_state=mtf_crude_state,
+                levels={"call_wall": call_wall, "put_wall": put_wall},
             )
             if crude_lvn_signal:
-                notifier.send_alert("A+ INSTITUTIONAL LVN SETUP (CRUDE)", crude_lvn_signal["formatted_message"])
-                logger_obj.log_trade(
-                    symbol=crude_lvn_signal["symbol"],
-                    direction=crude_lvn_signal["direction"],
-                    setup_type=crude_lvn_signal["grade"],
-                    score=crude_lvn_signal["score"],
-                    entry=crude_lvn_signal["entry"],
-                    sl=crude_lvn_signal["stop_loss"],
-                    t1=crude_lvn_signal["target_1"],
-                    t2=crude_lvn_signal["target_2"],
-                    rr=crude_lvn_signal["risk_reward"]
-                )
+                _dispatch_setup(crude_lvn_signal, "A+ INSTITUTIONAL LVN SETUP (CRUDEOIL)")
+                state_ref["last_crude_whale"] = None
 
         step = state_ref.get("crude_tick_count", 0) + 1
         state_ref["crude_tick_count"] = step
         if step % 5 == 1:
             print(
                 f"[{now.strftime('%H:%M:%S')}] [CRUDEOIL] LTP: {ltp:.2f} | "
-                f"Vol: {vol:,} | OI: {oi:,} | VWAP: {vwap:.2f}",
+                f"Vol: {vol:,} | OI: {oi:,} | VWAP: {vwap:.2f} | DOM: {dom_state['dom_bias']}",
                 flush=True
             )
 
     def on_connect():
         logger.info("[WS] Connected to Angel One real-time feed.")
-        notifier.send_alert("SYSTEM", "✅ WebSocket connected — real-time feed active.")
+        notifier.send_alert("SYSTEM", "✅ WebSocket connected — real-time L2 DOM + FRVP feed active.")
 
     def on_disconnect(reason: str):
         logger.warning(f"[WS] Disconnected: {reason}")

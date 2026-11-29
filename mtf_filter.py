@@ -32,13 +32,23 @@ REFRESH_INTERVAL_SECONDS = 300  # Refresh every 5 minutes
 
 class MultiTimeframeFilter:
     """
-    Tracks Higher Timeframe (15-Minute) Trend Bias for Nifty.
+    Tracks Higher Timeframe (15-Minute) Trend Bias for any Futures instrument (Nifty or Crude Oil).
     Runs asynchronously in the background so it never slows down tick processing.
     """
 
-    def __init__(self, smart_api=None, refresh_interval: int = REFRESH_INTERVAL_SECONDS):
+    def __init__(
+        self,
+        smart_api=None,
+        refresh_interval: int = REFRESH_INTERVAL_SECONDS,
+        symbol: str = "NIFTY",
+        token: Optional[str] = None,
+        exchange: str = "NFO",
+    ):
         self.smart_api = smart_api
         self.refresh_interval = refresh_interval
+        self.symbol = symbol
+        self.token = token
+        self.exchange = exchange
         self._lock = threading.Lock()
         self._bias_state: Dict[str, Any] = {
             "trend": "NEUTRAL",
@@ -93,11 +103,12 @@ class MultiTimeframeFilter:
             return None
 
         now = datetime.now()
-        # Look back 5 days to get enough 15m candles for accurate EMA 21
-        from_dt = now - timedelta(days=5)
+        # Look back 6 days to get enough 15m candles for accurate EMA 21 across weekends/holidays
+        from_dt = now - timedelta(days=6)
 
-        token = config.ANGEL_TOKENS["NIFTY_FUT"]["token"]
-        exchange = "NFO"
+        token_key = "CRUDEOIL_FUT" if "CRUDE" in self.symbol.upper() else "NIFTY_FUT"
+        token = self.token or config.ANGEL_TOKENS[token_key]["token"]
+        exchange = self.exchange or ("MCX" if token_key == "CRUDEOIL_FUT" else "NFO")
 
         params = {
             "exchange": exchange,
@@ -134,6 +145,7 @@ class MultiTimeframeFilter:
                 strength = "CHOPPY_OR_PULLBACK"
 
             res = {
+                "symbol": self.symbol,
                 "trend": trend,
                 "strength": strength,
                 "ema_fast": round(ema_fast, 2),
@@ -141,7 +153,7 @@ class MultiTimeframeFilter:
                 "last_close": round(last_close, 2),
                 "updated_at": now.strftime("%H:%M:%S")
             }
-            logger.info(f"[MTF 15M] Trend: {trend} ({strength}) | Close: {last_close} | EMA9: {res['ema_fast']} | EMA21: {res['ema_slow']}")
+            logger.info(f"[MTF 15M - {self.symbol}] Trend: {trend} ({strength}) | Close: {last_close} | EMA9: {res['ema_fast']} | EMA21: {res['ema_slow']}")
             return res
 
         except Exception as e:

@@ -268,12 +268,13 @@ class FixedRangeVolumeProfile:
             trough_vol = smoothed_vols[trough_idx]
             peak_avg = (smoothed_vols[idx1] + smoothed_vols[idx2]) / 2.0
 
-            # SOP Rule: LVN is a clear structural depression (<= 45% of surrounding peak volume)
+            # SOP Rule: LVN is a clear structural depression (<= 50% of surrounding peak volume)
             rel_depth = trough_vol / (peak_avg + 1e-5)
-            if rel_depth <= 0.45:
+            if rel_depth <= 0.50:
                 center_p = sorted_prices[trough_idx]
                 zone_low = round(center_p - (bin_size * 1.0), 2)
                 zone_high = round(center_p + (bin_size * 1.0), 2)
+                role = "SUPPORT" if center_p < poc else "RESISTANCE"
 
                 lvns.append(LVNZone(
                     center_price=center_p,
@@ -282,26 +283,45 @@ class FixedRangeVolumeProfile:
                     volume=trough_vol,
                     relative_depth=round(rel_depth, 3),
                     upper_hvn=sorted_prices[idx2],
-                    lower_hvn=sorted_prices[idx1]
+                    lower_hvn=sorted_prices[idx1],
+                    role=role
                 ))
 
-        # Check edge LVNs (low-volume shelves just beyond VAH and VAL)
-        # 1. Lower edge shelf (below VAL)
-        val_idx = min(range(n), key=lambda i: abs(sorted_prices[i] - sorted_prices[poc_idx]))
-        for i in range(1, min(hvn_indices[0] if hvn_indices else 1, n - 1)):
-            if smoothed_vols[i] <= 0.30 * poc_vol and smoothed_vols[i] < smoothed_vols[i + 1]:
-                p = sorted_prices[i]
-                if not any(z.contains_or_near(p) for z in lvns):
-                    lvns.append(LVNZone(
-                        center_price=p,
-                        price_low=round(p - bin_size, 2),
-                        price_high=round(p + bin_size, 2),
-                        volume=smoothed_vols[i],
-                        relative_depth=0.30,
-                        upper_hvn=sorted_prices[hvn_indices[0]] if hvn_indices else poc,
-                        lower_hvn=sorted_prices[0]
-                    ))
-                break
+        # Symmetrical Edge LVNs (low-volume rejection shelves just beyond HVN / VAH / VAL)
+        # 1. Lower edge shelf (below first HVN -> SUPPORT shelf)
+        if hvn_indices:
+            for i in range(hvn_indices[0] - 1, 0, -1):
+                if smoothed_vols[i] <= 0.35 * poc_vol and smoothed_vols[i] < smoothed_vols[i + 1]:
+                    p = sorted_prices[i]
+                    if not any(z.contains_or_near(p, tolerance=bin_size * 1.5) for z in lvns):
+                        lvns.append(LVNZone(
+                            center_price=p,
+                            price_low=round(p - bin_size, 2),
+                            price_high=round(p + bin_size, 2),
+                            volume=smoothed_vols[i],
+                            relative_depth=round(smoothed_vols[i] / (poc_vol + 1e-5), 3),
+                            upper_hvn=sorted_prices[hvn_indices[0]],
+                            lower_hvn=sorted_prices[0],
+                            role="SUPPORT"
+                        ))
+                    break
+
+            # 2. Upper edge shelf (above last HVN -> RESISTANCE shelf)
+            for i in range(hvn_indices[-1] + 1, n - 1):
+                if smoothed_vols[i] <= 0.35 * poc_vol and smoothed_vols[i] < smoothed_vols[i - 1]:
+                    p = sorted_prices[i]
+                    if not any(z.contains_or_near(p, tolerance=bin_size * 1.5) for z in lvns):
+                        lvns.append(LVNZone(
+                            center_price=p,
+                            price_low=round(p - bin_size, 2),
+                            price_high=round(p + bin_size, 2),
+                            volume=smoothed_vols[i],
+                            relative_depth=round(smoothed_vols[i] / (poc_vol + 1e-5), 3),
+                            upper_hvn=sorted_prices[-1],
+                            lower_hvn=sorted_prices[hvn_indices[-1]],
+                            role="RESISTANCE"
+                        ))
+                    break
 
         return hvns, lvns
 
@@ -353,15 +373,16 @@ class FootprintBarAggregator:
     Diagonal Imbalances (>= 300%), and Finished/Unfinished Auctions.
     """
 
-    def __init__(self, bar_duration_seconds: int = 180, bin_size: float = 2.5):
+    def __init__(self, bar_duration_seconds: int = 180, bin_size: float = 2.5, min_imb_vol: float = 15.0):
         self.bar_duration = bar_duration_seconds
         self.bin_size = bin_size
+        self.min_imb_vol = min_imb_vol
         self.current_bar: Optional[FootprintBar] = None
         self.bar_start_time: Optional[datetime] = None
         self.completed_bars: List[FootprintBar] = []
         self.cum_delta: float = 0.0
 
-    def on_tick(self, timestamp: datetime, price: float, volume: int, side: str = "BUY") -> Optional[FootprintBar]:
+    def on_tick(self, timestamp: datetime, price: float, volume: float, side: str = "BUY") -> Optional[FootprintBar]:
         """
         Processes a tick. Returns a completed FootprintBar when a 3-min window closes.
         """
@@ -430,7 +451,11 @@ class FootprintBarAggregator:
         )
 
     def _finalize_current_bar(self):
-        bar = self.current_bar
+        if self.current_bar:
+            self.compute_bar_microstructure(self.current_bar)
+
+    def compute_bar_microstructure(self, bar: FootprintBar):
+        """Computes POC, Finished Auctions, Diagonal Imbalances & Stacked Imbalances on a bar."""
         if not bar or not bar.levels:
             return
 
@@ -439,19 +464,28 @@ class FootprintBarAggregator:
         # Candle POC
         bar.candle_poc = max(sorted_levels, key=lambda p: bar.levels[p]["bid"] + bar.levels[p]["ask"])
 
+        # Reset derived structures for safe live intra-bar evaluation
+        bar.finished_auction_low = False
+        bar.finished_auction_high = False
+        bar.buy_imbalances = []
+        bar.sell_imbalances = []
+        bar.stacked_buy_imbalance = False
+        bar.stacked_sell_imbalance = False
+        bar.stacked_buy_levels = []
+        bar.stacked_sell_levels = []
+
         # Check Finished Auction at Extremes
-        # Low extreme: Zero on right side (ask) = Finished Auction on Buy Side
         lowest_lvl = sorted_levels[0]
         if bar.levels[lowest_lvl]["ask"] == 0 and bar.levels[lowest_lvl]["bid"] > 0:
             bar.finished_auction_low = True
 
-        # High extreme: Zero on left side (bid) = Finished Auction on Sell Side
         highest_lvl = sorted_levels[-1]
         if bar.levels[highest_lvl]["bid"] == 0 and bar.levels[highest_lvl]["ask"] > 0:
             bar.finished_auction_high = True
 
-        # Diagonal Imbalance Detection (>= 300% ratio diagonally: Ask at P vs Bid at P-bin)
+        # Diagonal Imbalance Detection (>= 300% ratio diagonally)
         imbalance_ratio = 3.0
+        min_v = self.min_imb_vol
         for i in range(len(sorted_levels) - 1):
             lower_p = sorted_levels[i]
             upper_p = sorted_levels[i + 1]
@@ -459,20 +493,17 @@ class FootprintBarAggregator:
             bid_lower = bar.levels[lower_p]["bid"]
             ask_upper = bar.levels[upper_p]["ask"]
 
-            # Diagonal Buy Imbalance: Ask[P+1] >= 3.0 * Bid[P]
-            if bid_lower > 0 and (ask_upper / bid_lower) >= imbalance_ratio and ask_upper >= 15:
+            if bid_lower > 0 and (ask_upper / bid_lower) >= imbalance_ratio and ask_upper >= min_v:
                 bar.buy_imbalances.append((upper_p, ask_upper, bid_lower))
-            elif bid_lower == 0 and ask_upper >= 15:
+            elif bid_lower == 0 and ask_upper >= min_v:
                 bar.buy_imbalances.append((upper_p, ask_upper, 0.0))
 
-            # Diagonal Sell Imbalance: Bid[lower] >= 3.0 * Ask[upper]
-            if ask_upper > 0 and (bid_lower / ask_upper) >= imbalance_ratio and bid_lower >= 15:
+            if ask_upper > 0 and (bid_lower / ask_upper) >= imbalance_ratio and bid_lower >= min_v:
                 bar.sell_imbalances.append((lower_p, bid_lower, ask_upper))
-            elif ask_upper == 0 and bid_lower >= 15:
+            elif ask_upper == 0 and bid_lower >= min_v:
                 bar.sell_imbalances.append((lower_p, bid_lower, 0.0))
 
         # Stacked Imbalance Detection (>= 3 contiguous price levels with imbalance)
-        # As established in Module 4 Orderflow: Stacked imbalances reveal institutional initiative
         buy_imb_levels = sorted([imb[0] for imb in bar.buy_imbalances])
         curr_streak = []
         for p in buy_imb_levels:
@@ -524,17 +555,32 @@ class FRVPLVNEngine:
          - TP2: Opposing HVN or Value Area boundary.
     """
 
-    def __init__(self, symbol: str = "NIFTY", bin_size: float = 2.5):
+    def __init__(
+        self,
+        symbol: str = "NIFTY",
+        bin_size: float = 12.5,
+        footprint_bin_size: Optional[float] = None,
+    ):
         self.symbol = symbol
         self.bin_size = bin_size
+        sym_up = symbol.upper()
+        is_btc = "BTC" in sym_up
+        is_crude = "CRUDE" in sym_up
+        # Micro footprint keeps fine tick granularity while FRVP uses volatility-scaled bins
+        self.footprint_bin_size = footprint_bin_size or (25.0 if is_btc else (2.0 if is_crude else 2.5))
+        bar_dur = 900 if is_btc else 180
+        min_imb = 0.5 if is_btc else 15.0
         self.profile: Optional[VolumeProfileResult] = None
         self.active_lvns: List[LVNZone] = []
-        self.footprint_aggregator = FootprintBarAggregator(bar_duration_seconds=180, bin_size=bin_size)
+        self.footprint_aggregator = FootprintBarAggregator(
+            bar_duration_seconds=bar_dur, bin_size=self.footprint_bin_size, min_imb_vol=min_imb
+        )
         self.current_state = "STANDBY"     # "STANDBY", "WAITING_FOR_LVN", "LVN_ENGAGED"
         self.engaged_lvn: Optional[LVNZone] = None
         self.recent_bars: List[FootprintBar] = []
         self._last_signal_time: Optional[datetime] = None
         self.cooldown_minutes = 5
+        self._flip_counts: Dict[float, int] = {}
 
     def calibrate_profile(
         self,
@@ -553,7 +599,10 @@ class FRVPLVNEngine:
             anchor_end=anchor_end
         )
         self.active_lvns = list(self.profile.lvns)
+        for lvn in self.active_lvns:
+            lvn.role = "SUPPORT" if lvn.center_price < self.profile.poc else "RESISTANCE"
         self.current_state = "WAITING_FOR_LVN"
+        self._flip_counts.clear()
 
         logger.info(
             f"[FRVP CALIBRATED] {self.symbol} | POC: {self.profile.poc:.2f} | "
@@ -562,19 +611,57 @@ class FRVPLVNEngine:
         )
         for idx, lvn in enumerate(self.active_lvns):
             logger.info(
-                f"  • LVN #{idx+1}: {lvn.center_price:.2f} "
+                f"  • LVN #{idx+1} [{lvn.role}]: {lvn.center_price:.2f} "
                 f"(Zone: {lvn.price_low:.2f} - {lvn.price_high:.2f}, Depth: {lvn.relative_depth*100:.1f}%)"
             )
 
         return self.profile
 
+    def _rolling_avg_volume(self) -> float:
+        """Computes dynamic rolling average volume across completed bars."""
+        sym_up = self.symbol.upper()
+        default_v = 5.0 if "BTC" in sym_up else (200.0 if "CRUDE" in sym_up else 1500.0)
+        if not self.recent_bars:
+            return default_v
+        vols = [b.volume for b in self.recent_bars[-10:] if b.volume > 0]
+        if not vols:
+            return default_v
+        return sum(vols) / len(vols)
+
     def get_engaged_lvn(self, price: float, tolerance: float = 3.0) -> Optional[LVNZone]:
         """
-        Checks if current price is inside or within tolerance of any marked LVN.
+        Checks if current price is inside or within tolerance of any marked LVN
+        or touching Value Area boundary extremes (VAL/VAH) for Sweep & Reclaim.
         """
         for lvn in self.active_lvns:
             if lvn.contains_or_near(price, tolerance=tolerance):
                 return lvn
+
+        # Secondary structural location: Value Area High / Low extreme shelf
+        if self.profile:
+            va_tol = self.bin_size * 1.0
+            if abs(price - self.profile.val) <= va_tol:
+                return LVNZone(
+                    center_price=self.profile.val,
+                    price_low=round(self.profile.val - self.bin_size, 2),
+                    price_high=round(self.profile.val + self.bin_size, 2),
+                    volume=0.0,
+                    relative_depth=0.35,
+                    upper_hvn=self.profile.poc,
+                    lower_hvn=self.profile.val,
+                    role="SUPPORT"
+                )
+            if abs(price - self.profile.vah) <= va_tol:
+                return LVNZone(
+                    center_price=self.profile.vah,
+                    price_low=round(self.profile.vah - self.bin_size, 2),
+                    price_high=round(self.profile.vah + self.bin_size, 2),
+                    volume=0.0,
+                    relative_depth=0.35,
+                    upper_hvn=self.profile.vah,
+                    lower_hvn=self.profile.poc,
+                    role="RESISTANCE"
+                )
         return None
 
     def check_cvd_expansion(self, direction: str) -> Tuple[bool, str]:
@@ -605,11 +692,15 @@ class FRVPLVNEngine:
         price: float,
         volume: int,
         side: str = "BUY",
-        whale_alert: Optional[dict] = None
+        whale_alert: Optional[dict] = None,
+        dom_state: Optional[dict] = None,
+        mtf_state: Optional[dict] = None,
+        levels: Optional[dict] = None,
     ) -> Optional[dict]:
         """
         Primary event handler called on each incoming tick.
-        Strictly enforces SOP: Evaluates orderflow ONLY when price is at an LVN.
+        Gap 1 Fix: Background Data Engine (Footprint, CVD, Rolling Vol) runs 100% of the time,
+        while execution signals stay muted until price physically touches an LVN or VA boundary.
         """
         completed_bar = self.footprint_aggregator.on_tick(timestamp, price, volume, side)
         if completed_bar:
@@ -617,10 +708,11 @@ class FRVPLVNEngine:
             if len(self.recent_bars) > 20:
                 self.recent_bars.pop(0)
 
-            # Course Rule: Dynamic LVN Invalidation & Role Flip
-            # If price accepts inside/beyond an LVN for >2 consecutive bars, mark as broken & flip role
+            # Gap 6 Fix: Dynamic LVN Invalidation & Role Flip (Support <-> Resistance)
+            # If price closes >2 consecutive 3-min bars accepted beyond the node, flip its role once.
             for l_node in self.active_lvns:
-                if l_node.is_broken:
+                key = round(l_node.center_price, 2)
+                if self._flip_counts.get(key, 0) >= 1:
                     continue
                 if l_node.role == "SUPPORT":
                     if completed_bar.close < l_node.price_low:
@@ -635,24 +727,25 @@ class FRVPLVNEngine:
 
                 if l_node.consecutive_candles_inside >= 2:
                     l_node.is_broken = True
+                    l_node.consecutive_candles_inside = 0
+                    self._flip_counts[key] = self._flip_counts.get(key, 0) + 1
                     old_role = l_node.role
                     l_node.role = "RESISTANCE" if old_role == "SUPPORT" else "SUPPORT"
                     logger.warning(
-                        f"[LVN INVALIDATION & FLIP] LVN {l_node.center_price:.2f} broken after 2 consecutive closes beyond. "
+                        f"[LVN INVALIDATION & ROLE FLIP] LVN {l_node.center_price:.2f} broken after 2 consecutive closes beyond. "
                         f"Flipped from {old_role} to {l_node.role}."
                     )
 
         # ─── Strict SOP Rule 1: Location-First (Strict Waiting Rule) ───────────
-        # Check if price physically touches a marked LVN zone
         lvn = self.get_engaged_lvn(price, tolerance=self.bin_size * 1.2)
 
         if not lvn:
-            # Outside LVN: Suppress orderflow evaluation (Discipline rule)
+            # Outside LVN / VA Boundary: Execution stays STANDBY (Noise Suppression)
             self.current_state = "WAITING_FOR_LVN"
             self.engaged_lvn = None
             return None
 
-        # Price is at LVN!
+        # Price is at LVN or VA Boundary!
         self.current_state = "LVN_ENGAGED"
         self.engaged_lvn = lvn
         lvn.tested_count += 1
@@ -664,6 +757,8 @@ class FRVPLVNEngine:
 
         # ─── Strict SOP Rule 2: Orderflow Micro-Structure Confirmation ─────────
         curr_bar = self.footprint_aggregator.current_bar
+        if curr_bar:
+            self.footprint_aggregator.compute_bar_microstructure(curr_bar)
         prev_bar = self.recent_bars[-1] if self.recent_bars else None
 
         signal = self._evaluate_lvn_rejection(
@@ -672,7 +767,10 @@ class FRVPLVNEngine:
             lvn=lvn,
             curr_bar=curr_bar,
             prev_bar=prev_bar,
-            whale_alert=whale_alert
+            whale_alert=whale_alert,
+            dom_state=dom_state,
+            mtf_state=mtf_state,
+            levels=levels,
         )
 
         if signal:
@@ -687,34 +785,45 @@ class FRVPLVNEngine:
         lvn: LVNZone,
         curr_bar: Optional[FootprintBar],
         prev_bar: Optional[FootprintBar],
-        whale_alert: Optional[dict]
+        whale_alert: Optional[dict],
+        dom_state: Optional[dict] = None,
+        mtf_state: Optional[dict] = None,
+        levels: Optional[dict] = None,
     ) -> Optional[dict]:
         """
-        Evaluates the 4 Micro-structural phenomena at the LVN tap:
-          1. Absorption at Node
-          2. Delta Divergence / Delta Confirmation
-          3. Diagonal Buying/Selling Imbalance (>= 300%)
-          4. Finished Auction Signal
+        Evaluates complete institutional confirmation stack at LVN / VA extreme:
+          1. Passive Absorption (Whale or Dynamic Relative Volume + Hold)
+          2. Delta Confirmation & Delta Divergence
+          3. Diagonal & Stacked Imbalance (>= 300% / >= 3 levels)
+          4. Value Area Sweep & Reclaim (VAL / VAH)
+          5. Cumulative Delta (CVD) Trend Expansion
+          6. Finished Auction Signal (0 print at extreme)
+          7. Level-2 DOM Limit Wall & Tape Speed Confirmation
+          8. Profile Shape, Option Walls & MTF 15M Trend Alignment
         """
         if not self.profile:
             return None
 
-        # Determine directional intent:
-        # Is price testing LVN as Support (bounce UP towards POC) or Resistance (rejection DOWN towards POC)?
         poc = self.profile.poc
-        
-        # If node role is set, respect it; otherwise establish from POC orientation
         if lvn.role == "RESISTANCE" or (not lvn.is_broken and lvn.center_price > poc):
             direction = "SHORT"
-            rejection_side = "RESISTANCE_REJECTION"
+            rejection_side = "BREAK_RETEST_SHORT" if lvn.is_broken else "RESISTANCE_REJECTION"
         else:
             direction = "LONG"
-            rejection_side = "SUPPORT_BOUNCE"
+            rejection_side = "BREAK_RETEST_LONG" if lvn.is_broken else "SUPPORT_BOUNCE"
+
+        # Gap 5 Fix: Anti-Chasing Guard (Do not enter if price already ran too far from LVN boundary)
+        max_chase = self.bin_size * 2.5
+        if direction == "LONG" and price > lvn.price_high + max_chase:
+            return None
+        if direction == "SHORT" and price < lvn.price_low - max_chase:
+            return None
 
         confirmations = []
+        orderflow_hits = 0
         score = 0
 
-        # ── 1. Absorption at Node ─────────────────────────────────────────────
+        # ── 1. Absorption at Node (Dynamic Relative Baseline) ─────────────────
         absorption_confirmed = False
         if whale_alert:
             res = whale_alert.get("result", "")
@@ -723,148 +832,266 @@ class FRVPLVNEngine:
                 absorption_confirmed = True
                 confirmations.append(f"Whale Volume Absorbed at LVN ({whale_alert.get('volume', 0):,} contracts)")
                 score += 30
+                orderflow_hits += 1
 
-        # Check if candle volume is elevated with price holding at the LVN
-        if not absorption_confirmed and curr_bar and curr_bar.volume >= 5000:
+        # Dynamic bar absorption threshold (scales cleanly for Nifty, Crude, BankNifty, BTC)
+        avg_vol = self._rolling_avg_volume()
+        sym_up = self.symbol.upper()
+        min_floor = 5.0 if "BTC" in sym_up else (150.0 if "CRUDE" in sym_up else 1000.0)
+        dyn_vol_thresh = max(min_floor, avg_vol * 1.25)
+
+        if not absorption_confirmed and curr_bar and curr_bar.volume >= dyn_vol_thresh:
             if direction == "LONG" and curr_bar.close >= lvn.price_low:
                 absorption_confirmed = True
-                confirmations.append(f"Passive Absorption of Sellers at LVN Floor (Vol: {curr_bar.volume:,})")
+                confirmations.append(f"Passive Absorption at Support (Vol: {curr_bar.volume:,} vs Avg {avg_vol:,.0f})")
                 score += 25
+                orderflow_hits += 1
             elif direction == "SHORT" and curr_bar.close <= lvn.price_high:
                 absorption_confirmed = True
-                confirmations.append(f"Passive Absorption of Buyers at LVN Ceiling (Vol: {curr_bar.volume:,})")
+                confirmations.append(f"Passive Absorption at Resistance (Vol: {curr_bar.volume:,} vs Avg {avg_vol:,.0f})")
                 score += 25
+                orderflow_hits += 1
 
         # ── 2. Delta Confirmation & Divergence ────────────────────────────────
         delta_confirmed = False
         if curr_bar:
-            # Positive Delta for Long bounce; Negative Delta for Short rejection
             if direction == "LONG" and curr_bar.delta > 0:
                 delta_confirmed = True
                 confirmations.append(f"Bullish Delta Confirmation (Delta: +{curr_bar.delta:,.0f})")
                 score += 25
+                orderflow_hits += 1
             elif direction == "SHORT" and curr_bar.delta < 0:
                 delta_confirmed = True
                 confirmations.append(f"Bearish Delta Confirmation (Delta: {curr_bar.delta:,.0f})")
                 score += 25
+                orderflow_hits += 1
 
-            # Delta Divergence: price made extreme at LVN but delta contrasted
             if prev_bar and not delta_confirmed:
                 if direction == "LONG" and curr_bar.low <= prev_bar.low and curr_bar.delta > prev_bar.delta:
                     delta_confirmed = True
                     confirmations.append(f"Bullish Delta Divergence (Price Lower Low, Delta Higher: {curr_bar.delta:,.0f} vs {prev_bar.delta:,.0f})")
                     score += 30
+                    orderflow_hits += 1
                 elif direction == "SHORT" and curr_bar.high >= prev_bar.high and curr_bar.delta < prev_bar.delta:
                     delta_confirmed = True
                     confirmations.append(f"Bearish Delta Divergence (Price Higher High, Delta Lower: {curr_bar.delta:,.0f} vs {prev_bar.delta:,.0f})")
                     score += 30
+                    orderflow_hits += 1
 
         # ── 3. Diagonal & Stacked Imbalance (>= 300% ratio) ───────────────────
-        # Module 4 Video 1: Stacked diagonal imbalances (>= 3 adjacent levels) show massive institutional initiative
-        imbalance_confirmed = False
         if curr_bar:
-            # Stacked Imbalance Check
             if direction == "LONG" and (curr_bar.stacked_buy_imbalance or (prev_bar and prev_bar.stacked_buy_imbalance)):
-                imbalance_confirmed = True
                 lvls = curr_bar.stacked_buy_levels or (prev_bar.stacked_buy_levels if prev_bar else [])
                 lvls_str = ", ".join(f"{p:.2f}" for p in lvls) if lvls else "3+ levels"
                 confirmations.append(f"Stacked Buy Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Initiative")
                 score += 30
+                orderflow_hits += 1
             elif direction == "SHORT" and (curr_bar.stacked_sell_imbalance or (prev_bar and prev_bar.stacked_sell_imbalance)):
-                imbalance_confirmed = True
                 lvls = curr_bar.stacked_sell_levels or (prev_bar.stacked_sell_levels if prev_bar else [])
                 lvls_str = ", ".join(f"{p:.2f}" for p in lvls) if lvls else "3+ levels"
                 confirmations.append(f"Stacked Sell Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Hammering")
                 score += 30
+                orderflow_hits += 1
             elif direction == "LONG" and curr_bar.buy_imbalances:
-                imbalance_confirmed = True
                 top_imb = curr_bar.buy_imbalances[-1]
-                confirmations.append(f"Diagonal Buying Imbalance >= 300% at {top_imb[0]:.2f} (Aggressive buyers stepping in)")
+                confirmations.append(f"Diagonal Buying Imbalance >= 300% at {top_imb[0]:.2f}")
                 score += 25
+                orderflow_hits += 1
             elif direction == "SHORT" and curr_bar.sell_imbalances:
-                imbalance_confirmed = True
                 top_imb = curr_bar.sell_imbalances[-1]
-                confirmations.append(f"Diagonal Selling Imbalance >= 300% at {top_imb[0]:.2f} (Aggressive sellers hammering down)")
+                confirmations.append(f"Diagonal Selling Imbalance >= 300% at {top_imb[0]:.2f}")
                 score += 25
+                orderflow_hits += 1
 
         # ── 4. Value Area Sweep & Reclaim ─────────────────────────────────────
-        # Module 2 Video 3: Liquidity sweep outside Value Area into LVN followed by immediate reclaim
         va_sweep_confirmed = False
         if curr_bar and self.profile:
             if direction == "LONG" and curr_bar.low <= self.profile.val and curr_bar.close >= self.profile.val:
                 va_sweep_confirmed = True
-                confirmations.append(f"VAL Liquidity Sweep & Reclaim (Wicked to {curr_bar.low:.2f}, closed back above VAL {self.profile.val:.2f})")
+                confirmations.append(f"VAL Liquidity Sweep & Reclaim (Wicked {curr_bar.low:.2f}, reclaimed VAL {self.profile.val:.2f})")
                 score += 25
+                orderflow_hits += 1
             elif direction == "SHORT" and curr_bar.high >= self.profile.vah and curr_bar.close <= self.profile.vah:
                 va_sweep_confirmed = True
-                confirmations.append(f"VAH Liquidity Sweep & Rejection (Spiked to {curr_bar.high:.2f}, closed back below VAH {self.profile.vah:.2f})")
+                confirmations.append(f"VAH Liquidity Sweep & Rejection (Spiked {curr_bar.high:.2f}, rejected VAH {self.profile.vah:.2f})")
                 score += 25
+                orderflow_hits += 1
 
         # ── 5. Cumulative Delta (CVD) Trend Continuation ──────────────────────
-        # Module 4 Video 1: Trend continuation when CVD expands steadily in trade direction
         cvd_expanding, cvd_msg = self.check_cvd_expansion(direction)
         if cvd_expanding:
-            confirmations.append(f"Cumulative Delta Expansion: {cvd_msg} — Institutional Trend Holding")
+            confirmations.append(f"Cumulative Delta Expansion: {cvd_msg}")
             score += 20
+            orderflow_hits += 1
 
         # ── 6. Finished Auction Signal ────────────────────────────────────────
-        finished_auction_confirmed = False
         if curr_bar:
             if direction == "LONG" and curr_bar.finished_auction_low:
-                finished_auction_confirmed = True
-                confirmations.append("Finished Auction on Low (Zero print on extreme ask - Seller exhaustion)")
+                confirmations.append("Finished Auction on Low (0 print on Ask extreme — Seller exhaustion)")
                 score += 20
+                orderflow_hits += 1
             elif direction == "SHORT" and curr_bar.finished_auction_high:
-                finished_auction_confirmed = True
-                confirmations.append("Finished Auction on High (Zero print on extreme bid - Buyer exhaustion)")
+                confirmations.append("Finished Auction on High (0 print on Bid extreme — Buyer exhaustion)")
                 score += 20
+                orderflow_hits += 1
 
-        # Playbook Threshold: Requires at least 2 strong orderflow confirmations (Score >= 50)
-        if score < 50 or len(confirmations) < 2:
+        # ── 7. Level-2 DOM Limit Wall & Tape Speed Confirmation (Module 6 SOP) ─
+        if dom_state:
+            dom_bias = dom_state.get("dom_bias", "NEUTRAL")
+            tape_regime = dom_state.get("tape_regime", "NORMAL")
+            spoof_alert = dom_state.get("spoof_alert")
+
+            if direction == "LONG":
+                if dom_state.get("bid_wall") or dom_bias == "BID_HEAVY":
+                    wall_p = dom_state["bid_wall"]["price"] if dom_state.get("bid_wall") else price
+                    confirmations.append(f"DOM Passive Bid Support Wall ({dom_bias}, Imbalance {dom_state.get('dom_imbalance_ratio', 1.0)}x @ {wall_p:.2f})")
+                    score += 15
+                    orderflow_hits += 1
+                if spoof_alert and "BID_SPOOF" in spoof_alert:
+                    score -= 15
+                    confirmations.append(f"Warning: {spoof_alert} (-15 pts)")
+            else:
+                if dom_state.get("ask_wall") or dom_bias == "ASK_HEAVY":
+                    wall_p = dom_state["ask_wall"]["price"] if dom_state.get("ask_wall") else price
+                    confirmations.append(f"DOM Passive Ask Resistance Wall ({dom_bias}, Imbalance {dom_state.get('dom_imbalance_ratio', 1.0)}x @ {wall_p:.2f})")
+                    score += 15
+                    orderflow_hits += 1
+                if spoof_alert and "ASK_SPOOF" in spoof_alert:
+                    score -= 15
+                    confirmations.append(f"Warning: {spoof_alert} (-15 pts)")
+
+            if tape_regime == "DECELERATING":
+                confirmations.append(f"Tape Speed Deceleration at LVN ({dom_state.get('tape_speed_tps', 0)} ticks/s)")
+                score += 10
+
+        # ── 8. Gap 2 & 3 Fix: Profile Shape, Option Walls & MTF Alignment ─────
+        shape = self.profile.profile_shape
+        is_d_shape = "D-Shape" in shape
+        is_p_shape = "P-Shape" in shape
+        is_b_bear = "b-Shape" in shape
+
+        if is_p_shape:
+            if direction == "LONG":
+                score += 10
+                confirmations.append("AMT Shape Aligned: P-Shape Bullish Profile")
+            elif not va_sweep_confirmed:
+                score -= 15
+                confirmations.append("Counter-Shape Penalty: SHORT vs P-Shape (-15 pts)")
+        elif is_b_bear:
+            if direction == "SHORT":
+                score += 10
+                confirmations.append("AMT Shape Aligned: b-Shape Bearish Profile")
+            elif not va_sweep_confirmed:
+                score -= 15
+                confirmations.append("Counter-Shape Penalty: LONG vs b-Shape (-15 pts)")
+        elif is_d_shape and not va_sweep_confirmed:
+            # Master Guide Page 5: Avoid low-conviction mid-range D-Shape chop unless outer sweep
+            score -= 15
+
+        if levels:
+            call_wall = levels.get("call_wall", 0.0)
+            put_wall = levels.get("put_wall", 0.0)
+            wall_tol = 20.0 if "CRUDE" in self.symbol.upper() else 40.0
+            if direction == "SHORT" and call_wall > 0 and abs(price - call_wall) <= wall_tol:
+                score += 15
+                confirmations.append(f"Option Call Wall Confluence ({call_wall:,.0f})")
+            elif direction == "LONG" and put_wall > 0 and abs(price - put_wall) <= wall_tol:
+                score += 15
+                confirmations.append(f"Option Put Wall Confluence ({put_wall:,.0f})")
+
+        if mtf_state:
+            macro_trend = mtf_state.get("trend", "NEUTRAL")
+            if (direction == "LONG" and macro_trend == "BULLISH") or (direction == "SHORT" and macro_trend == "BEARISH"):
+                score += 15
+                confirmations.append(f"15M MTF Macro Trend Aligned ({macro_trend})")
+            elif (direction == "LONG" and macro_trend == "BEARISH") or (direction == "SHORT" and macro_trend == "BULLISH"):
+                score -= 15
+                confirmations.append(f"Counter-Trend 15M Warning ({macro_trend}, -15 pts)")
+
+        # Session timing & EOD Liquidity Guard
+        ts_time = timestamp.time()
+        sym_up = self.symbol.upper()
+        if "BTC" in sym_up:
+            # 24/7 Crypto market: Master Guide prime window 00:00 -> 14:30 IST bonus
+            if time(0, 0) <= ts_time <= time(14, 30):
+                score += 10
+                confirmations.append("BTC Master Guide Prime Window (00:00–14:30 IST, +10 pts)")
+        elif "CRUDE" in sym_up:
+            if ts_time >= time(22, 45) and ts_time <= time(23, 55):
+                return None
+            if time(9, 0) <= ts_time < time(13, 30):
+                score -= 15
+                confirmations.append("Thin MCX Morning Session Caution (-15 pts)")
+            elif time(18, 30) <= ts_time <= time(22, 30):
+                score += 10
+                confirmations.append("US NYMEX Peak Crude Liquidity Window (+10 pts)")
+        else:
+            if time(15, 5) <= ts_time <= time(15, 30):
+                return None
+
+        score = max(0, min(100, score))
+        min_req_score = 65 if (is_d_shape and not va_sweep_confirmed) else 50
+        if score < min_req_score or orderflow_hits < 2:
             return None
 
-        # ── 5. Risk Management & Target Calculation ───────────────────────────
-        # SOP Rule: Stop Loss sits strictly 1-2 ticks beyond the outer boundary of LVN zone
-        tick_offset = self.bin_size * 2.0  # e.g., 5.0 pts for Nifty, 4.0 pts for Crude
+        # ── 9. Fixed Risk Management & Outward Target Orientation ─────────────
+        # SOP Rule: Stop Loss strictly beyond LVN outer boundary + volatility buffer.
+        # Gap 6 Fix: For flipped Break & Retest trades where POC is behind SL, target outward!
+        tick_offset = round(self.bin_size * 1.5, 2)
         if direction == "LONG":
             sl_price = round(lvn.price_low - tick_offset, 2)
-            risk = max(1.0, round(price - sl_price, 2))
-            tp1 = round(poc, 2)
-            tp2 = round(lvn.upper_hvn if lvn.upper_hvn > poc else self.profile.vah, 2)
+            risk = max(self.bin_size * 1.5, round(price - sl_price, 2))
+            if poc > price + risk:
+                tp1 = round(poc, 2)
+                tp2 = round(max(lvn.upper_hvn, self.profile.vah, tp1 + risk), 2)
+            else:
+                upper_target = max(lvn.upper_hvn, self.profile.vah)
+                tp1 = round(upper_target, 2) if upper_target >= price + (risk * 1.2) else round(price + (risk * 2.0), 2)
+                tp2 = round(max(tp1 + risk * 1.5, price + risk * 3.0), 2)
+            reward_tp1 = tp1 - price
         else:
             sl_price = round(lvn.price_high + tick_offset, 2)
-            risk = max(1.0, round(sl_price - price, 2))
-            tp1 = round(poc, 2)
-            tp2 = round(lvn.lower_hvn if lvn.lower_hvn < poc else self.profile.val, 2)
+            risk = max(self.bin_size * 1.5, round(sl_price - price, 2))
+            if poc < price - risk:
+                tp1 = round(poc, 2)
+                tp2 = round(min(lvn.lower_hvn, self.profile.val, tp1 - risk), 2)
+            else:
+                lower_target = min(lvn.lower_hvn, self.profile.val)
+                tp1 = round(lower_target, 2) if lower_target <= price - (risk * 1.2) else round(price - (risk * 2.0), 2)
+                tp2 = round(min(tp1 - risk * 1.5, price - risk * 3.0), 2)
+            reward_tp1 = price - tp1
 
-        reward_tp1 = abs(tp1 - price)
+        if reward_tp1 / risk < 1.2:
+            return None
+
         rr_tp1 = f"1 : {reward_tp1 / risk:.1f}"
         reward_tp2 = abs(tp2 - price)
         rr_tp2 = f"1 : {reward_tp2 / risk:.1f}"
 
-        grade = "A+ INSTITUTIONAL LVN REJECTION SETUP"
+        grade = f"A+ INSTITUTIONAL {rejection_side.replace('_', ' ')} SETUP"
         icon = "🎯"
 
         formatted_msg = (
-            f"{icon} {grade} (Orderflow Score: {score}/100)\n"
+            f"{icon} {grade} (Score: {score}/100)\n"
             f"Asset         : {self.symbol}\n"
             f"Trigger       : LVN Physical Tap & Rejection ({rejection_side})\n"
             f"LVN Zone      : {lvn.price_low:.2f} – {lvn.price_high:.2f} (Center: {lvn.center_price:.2f})\n"
             f"Profile Shape : {self.profile.profile_shape}\n"
-            f"Direction     : {'CALL / LONG (Bounce towards POC)' if direction == 'LONG' else 'PUT / SHORT (Rejection towards POC)'}\n"
+            f"Direction     : {'CALL / LONG' if direction == 'LONG' else 'PUT / SHORT'}\n"
             f"Entry Price   : {price:.2f}\n"
-            f"Stop-Loss     : {sl_price:.2f} (Strictly 1–2 ticks beyond LVN outer edge | Risk: {risk:.1f} pts)\n"
-            f"Target 1 (POC): {tp1:.2f} (R:R {rr_tp1}) [Primary Price Magnet]\n"
-            f"Target 2 (HVN): {tp2:.2f} (R:R {rr_tp2}) [Value Area Boundary / Macro Node]\n\n"
-            f"🔬 Verified Orderflow Confirmations (At LVN Tap):\n" +
+            f"Stop-Loss     : {sl_price:.2f} (Tight outer LVN boundary | Risk: {risk:.1f} pts)\n"
+            f"Target 1      : {tp1:.2f} (R:R {rr_tp1}) [Book 50% & Move SL -> Breakeven]\n"
+            f"Target 2      : {tp2:.2f} (R:R {rr_tp2}) [Trail 50% Runner]\n\n"
+            f"🔬 Verified Orderflow & Context Confirmations:\n" +
             "\n".join([f"  ✅ {c}" for c in confirmations]) +
-            (f"\n\n📈 Institutional Trailing SOP: CVD expanding with trend. Move Stop-Loss to Breakeven at TP1 and trail runner to TP2 ({tp2:.2f})." if cvd_expanding else "") +
-            f"\n\n⚠️ Invalidation Rule: If price accepts inside LVN for >2 candles without rejecting, structural thesis is invalidated."
+            (f"\n\n📈 Trailing SOP: CVD expanding in trade direction — hold 50% runner to TP2 ({tp2:.2f})." if cvd_expanding else "") +
+            f"\n\n⚠️ Invalidation Rule: >2 consecutive 3-min closes accepted beyond node flips role Support ↔ Resistance."
         )
 
         return {
             "symbol": self.symbol,
             "direction": direction,
+            "setup_type": rejection_side,
             "grade": grade,
             "score": score,
             "entry": price,
@@ -931,48 +1158,69 @@ class FRVPLVNEngine:
 def fetch_and_calibrate_smartapi(
     smart_api,
     symbol: str = "NIFTY",
-    exchange: str = "NSE",
-    token: str = "99926000",
+    exchange: str = "NFO",
+    token: str = "58875",
     bin_size: float = 2.5
 ) -> FRVPLVNEngine:
     """
-    Fetches 3-minute candles from Angel One SmartAPI and calibrates the FRVP engine.
-    Anchors: Previous trading day 09:15 AM to Current Day 09:21 AM (or latest completed candle).
+    Fetches 3-minute candles from Angel One SmartAPI over a 7-day lookback and
+    calibrates the FRVP engine accurately even across weekends or holidays.
+    Anchors: Most recent prior session open -> current session 09:21 AM (or latest session).
     """
     engine = FRVPLVNEngine(symbol=symbol, bin_size=bin_size)
     now = datetime.now()
-
-    # Determine previous trading day
-    days_back = 3 if now.weekday() == 0 else 1  # If Monday, look back to Friday
-    prev_trading_day = now - timedelta(days=days_back)
-    start_time = prev_trading_day.replace(hour=9, minute=15, second=0, microsecond=0)
-
-    # End time: 09:21 AM today if past 09:21, else current time
-    cutoff_today = now.replace(hour=9, minute=21, second=0, microsecond=0)
-    end_time = cutoff_today if now >= cutoff_today else now
+    lookback_start = (now - timedelta(days=7)).replace(hour=9, minute=0, second=0, microsecond=0)
 
     params = {
         "exchange": exchange,
         "symboltoken": token,
         "interval": "THREE_MINUTE",
-        "fromdate": start_time.strftime("%Y-%m-%d %H:%M"),
-        "todate": end_time.strftime("%Y-%m-%d %H:%M")
+        "fromdate": lookback_start.strftime("%Y-%m-%d %H:%M"),
+        "todate": now.strftime("%Y-%m-%d %H:%M")
     }
 
     try:
         resp = smart_api.getCandleData(params) if smart_api else None
-        if resp and resp.get("status") is True and len(resp.get("data", [])) >= 10:
-            candles = resp.get("data", [])
-            engine.calibrate_profile(candles, anchor_start=start_time, anchor_end=end_time)
-            logger.info(f"Successfully calibrated FRVP for {symbol} using {len(candles)} SmartAPI candles.")
-            return engine
-        else:
-            logger.warning(f"SmartAPI candle fetch empty or failed for {symbol}. Falling back to default calibration.")
+        raw_candles = resp.get("data", []) if (resp and resp.get("status") is True) else []
+        if len(raw_candles) >= 15:
+            # Group by trading date to anchor strictly Prev Trading Day -> Current 09:21 AM
+            by_date: Dict[Any, List[Any]] = {}
+            for c in raw_candles:
+                dt = datetime.fromisoformat(c[0]).replace(tzinfo=None)
+                by_date.setdefault(dt.date(), []).append((dt, c))
+
+            sorted_dates = sorted(by_date.keys())
+            today = now.date()
+
+            if today in by_date and len(sorted_dates) >= 2:
+                prev_day = sorted_dates[-2]
+                cutoff = now.replace(hour=9, minute=21, second=0, microsecond=0)
+                anchor_pairs = by_date[prev_day] + [p for p in by_date[today] if p[0] <= cutoff]
+            elif len(sorted_dates) >= 2:
+                # Running after hours or weekend: anchor second-latest full day + latest opening
+                prev_day = sorted_dates[-2]
+                last_day = sorted_dates[-1]
+                cutoff = datetime.combine(last_day, time(9, 21))
+                anchor_pairs = by_date[prev_day] + [p for p in by_date[last_day] if p[0] <= cutoff]
+            else:
+                anchor_pairs = by_date[sorted_dates[-1]]
+
+            anchor_candles = [p[1] for p in anchor_pairs]
+            if len(anchor_candles) >= 10:
+                t_start = anchor_pairs[0][0]
+                t_end = anchor_pairs[-1][0]
+                engine.calibrate_profile(anchor_candles, anchor_start=t_start, anchor_end=t_end)
+                logger.info(
+                    f"Calibrated FRVP for {symbol} ({exchange}:{token}) using {len(anchor_candles)} SmartAPI candles "
+                    f"[{t_start.strftime('%Y-%m-%d %H:%M')} -> {t_end.strftime('%Y-%m-%d %H:%M')}]."
+                )
+                return engine
+        logger.warning(f"SmartAPI candle fetch empty or insufficient for {symbol}. Using offline fallback.")
     except Exception as e:
         logger.warning(f"SmartAPI getCandleData error for {symbol}: {e}")
 
-    # Fallback to default structural profile
-    return create_default_calibrated_engine(symbol=symbol, bin_size=bin_size)
+    default_price = 7800.0 if "CRUDE" in symbol.upper() else 25800.0
+    return create_default_calibrated_engine(symbol=symbol, current_price=default_price, bin_size=bin_size)
 
 
 def create_default_calibrated_engine(
@@ -995,20 +1243,56 @@ def create_default_calibrated_engine(
     candles = []
     p_center = round(current_price / bin_size) * bin_size
 
+    # Scale cluster distances by bin_size so both micro (2.5) and macro (12.5) profiles yield ~30 bins
     # 1. Lower HVN cluster
     for i in range(12):
         t = base_t + timedelta(minutes=3 * i)
-        candles.append([t.isoformat(), p_center - 45, p_center - 30, p_center - 50, p_center - 35, 20000])
+        candles.append([t.isoformat(), p_center - 18*bin_size, p_center - 12*bin_size, p_center - 20*bin_size, p_center - 14*bin_size, 20000])
 
     # 2. LVN Valley (Sharp transition, thin volume)
     for i in range(12, 15):
         t = base_t + timedelta(minutes=3 * i)
-        candles.append([t.isoformat(), p_center - 25, p_center - 10, p_center - 28, p_center - 12, 2500])
+        candles.append([t.isoformat(), p_center - 10*bin_size, p_center - 4*bin_size, p_center - 11*bin_size, p_center - 5*bin_size, 2500])
 
     # 3. Upper HVN / POC cluster
     for i in range(15, 35):
         t = base_t + timedelta(minutes=3 * i)
-        candles.append([t.isoformat(), p_center + 5, p_center + 30, p_center, p_center + 20, 32000])
+        candles.append([t.isoformat(), p_center + 2*bin_size, p_center + 12*bin_size, p_center, p_center + 8*bin_size, 32000])
 
     engine.calibrate_profile(candles, anchor_start=base_t, anchor_end=now)
     return engine
+
+
+def fetch_and_calibrate_btc(
+    symbol: str = "BTCUSDT",
+    bin_size: float = 150.0,
+    footprint_bin_size: float = 25.0,
+) -> FRVPLVNEngine:
+    """
+    Fetches 15-minute candles for BTCUSDT from zero-auth Binance CDN and
+    calibrates FRVP per Master Guide Page 6: Prev Day 03:30 AM -> Current Day 03:30 AM IST.
+    """
+    engine = FRVPLVNEngine(symbol=symbol, bin_size=bin_size, footprint_bin_size=footprint_bin_size)
+    try:
+        from btc_client import fetch_btc_klines
+        bars = fetch_btc_klines(interval="15m", days=3, symbol=symbol)
+        if len(bars) >= 40:
+            by_crypto_day: Dict[Any, List[dict]] = {}
+            for b in bars:
+                crypto_day = (b["dt"] - timedelta(hours=3, minutes=30)).date()
+                by_crypto_day.setdefault(crypto_day, []).append(b)
+            sorted_days = sorted(by_crypto_day.keys())
+            anchor_bars = by_crypto_day[sorted_days[-2]] if len(sorted_days) >= 2 else by_crypto_day[sorted_days[-1]]
+            if len(anchor_bars) < 20 and len(sorted_days) >= 2:
+                anchor_bars = by_crypto_day[sorted_days[-2]] + anchor_bars
+            raw = [b["raw"] for b in anchor_bars]
+            engine.calibrate_profile(raw, anchor_start=anchor_bars[0]["dt"], anchor_end=anchor_bars[-1]["dt"])
+            logger.info(
+                f"Calibrated FRVP for {symbol} (03:30 AM IST anchor, {len(raw)} 15m candles) "
+                f"[{anchor_bars[0]['dt'].strftime('%Y-%m-%d %H:%M')} -> {anchor_bars[-1]['dt'].strftime('%Y-%m-%d %H:%M')}]."
+            )
+            return engine
+    except Exception as e:
+        logger.warning(f"BTC FRVP calibration error: {e}")
+
+    return create_default_calibrated_engine(symbol=symbol, current_price=58700.0, bin_size=bin_size)

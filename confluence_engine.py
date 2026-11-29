@@ -28,12 +28,16 @@ class ConfluenceEngine:
                        cooldown_minutes: int = 3,
                        mtf_state: dict | None = None,
                        is_simulated: bool = False,
-                       lvn_state: dict | None = None) -> dict | None:
+                       lvn_state: dict | None = None,
+                       dom_state: dict | None = None,
+                       news_caution: bool = False) -> dict | None:
         if timestamp is None:
             timestamp = datetime.now()
 
-        # ── 0. Market Hours Guard ─────────────────────────────────────────────
-        if not is_simulated and not MarketHours.is_market_open(timestamp):
+        # ── 0. Market Hours Guard (Asset-Aware: NSE, MCX, or 24/7 BINANCE) ───
+        sym_up = symbol.upper()
+        exchange = "BINANCE" if "BTC" in sym_up else ("MCX" if "CRUDE" in sym_up else "NSE")
+        if not is_simulated and not MarketHours.is_market_open(timestamp, exchange=exchange):
             return None
 
         # ── Cooldown Check ────────────────────────────────────────────────────
@@ -45,8 +49,8 @@ class ConfluenceEngine:
         factors = []
         direction = "NEUTRAL"
 
-        call_wall = levels.get("call_wall", 0.0)
-        put_wall = levels.get("put_wall", 0.0)
+        call_wall = levels.get("call_wall", 0.0) if levels else 0.0
+        put_wall = levels.get("put_wall", 0.0) if levels else 0.0
         vwap = vwap_state.get("vwap", current_price)
         upper_1sd = vwap_state.get("vwap_upper_1sd", current_price)
         lower_1sd = vwap_state.get("vwap_lower_1sd", current_price)
@@ -60,7 +64,11 @@ class ConfluenceEngine:
             lvn_center = lvn_state.get("lvn_center", current_price)
             poc = lvn_state.get("poc", current_price)
             score += 25
-            if current_price < poc:
+            explicit_dir = lvn_state.get("direction")
+            if explicit_dir in ("LONG", "SHORT"):
+                direction = explicit_dir
+                factors.append(f"At FRVP LVN ({lvn_center:.1f}) — {lvn_state.get('setup_type', direction)}")
+            elif current_price < poc:
                 direction = "LONG"
                 factors.append(f"At FRVP LVN Support ({lvn_center:.1f}) — Rejection bounce towards POC ({poc:.1f})")
             else:
@@ -72,8 +80,9 @@ class ConfluenceEngine:
                 for conf in lvn_state.get("confirmations", []):
                     factors.append(f"LVN Orderflow: {conf}")
 
-        near_call_wall = call_wall > 0 and abs(current_price - call_wall) <= 25.0
-        near_put_wall = put_wall > 0 and abs(current_price - put_wall) <= 25.0
+        wall_tol = 15.0 if exchange == "MCX" else 25.0
+        near_call_wall = call_wall > 0 and abs(current_price - call_wall) <= wall_tol
+        near_put_wall = put_wall > 0 and abs(current_price - put_wall) <= wall_tol
 
         if not lvn_active:
             if near_call_wall:
@@ -86,7 +95,7 @@ class ConfluenceEngine:
                 factors.append(f"At Put Wall Support ({put_wall:,.0f})")
 
         # -------------------------------------------------------------
-        # 2. Orderflow / Whale Absorption Check (25 Pts)
+        # 2. Orderflow / Whale & DOM Check (25 Pts + DOM Bonus)
         # -------------------------------------------------------------
         if whale_alert:
             result = whale_alert.get("result", "")
@@ -105,6 +114,15 @@ class ConfluenceEngine:
                 direction = "LONG" if current_price > vwap else "SHORT"
                 factors.append("Whale Breakout Momentum")
 
+        if dom_state:
+            dom_bias = dom_state.get("dom_bias", "NEUTRAL")
+            if (direction == "LONG" and dom_bias == "BID_HEAVY") or (direction == "SHORT" and dom_bias == "ASK_HEAVY"):
+                score += 10
+                factors.append(f"DOM Orderbook Imbalance ({dom_bias}: {dom_state.get('dom_imbalance_ratio', 1.0)}x)")
+            elif dom_state.get("spoof_alert"):
+                score -= 10
+                factors.append(f"DOM Spoofing Alert ({dom_state['spoof_alert']})")
+
         # -------------------------------------------------------------
         # 3. VWAP Band Stretch / Mean Reversion (25 Pts)
         # -------------------------------------------------------------
@@ -119,18 +137,19 @@ class ConfluenceEngine:
             factors.append(f"Trending in direction of VWAP ({vwap:.1f})")
 
         # -------------------------------------------------------------
-        # 4. BankNifty Lead-Lag Momentum Check (25 Pts)
+        # 4. BankNifty Lead-Lag Momentum Check (25 Pts, NSE Indices)
         # -------------------------------------------------------------
-        signal = lead_lag_state.get("signal", "")
-        if direction == "LONG" and signal in ["BANKNIFTY_LEADING_BULLISH", "BULLISH_SYNC"]:
-            score += 25
-            factors.append("BankNifty surging / leading bullish")
-        elif direction == "SHORT" and signal in ["BANKNIFTY_LEADING_BEARISH", "BEARISH_SYNC"]:
-            score += 25
-            factors.append("BankNifty dragging / leading bearish")
-        elif signal == "DIVERGENT":
-            score -= 10
-            factors.append("Caution: BankNifty & Nifty diverging")
+        signal = lead_lag_state.get("signal", "") if lead_lag_state else ""
+        if signal:
+            if direction == "LONG" and signal in ["BANKNIFTY_LEADING_BULLISH", "BULLISH_SYNC"]:
+                score += 25
+                factors.append("BankNifty surging / leading bullish")
+            elif direction == "SHORT" and signal in ["BANKNIFTY_LEADING_BEARISH", "BEARISH_SYNC"]:
+                score += 25
+                factors.append("BankNifty dragging / leading bearish")
+            elif signal == "DIVERGENT":
+                score -= 10
+                factors.append("Caution: BankNifty & Nifty diverging")
 
         # -------------------------------------------------------------
         # 5. Multi-Timeframe (15M) Macro Trend Filter (+15 / -20 Pts)
@@ -151,14 +170,27 @@ class ConfluenceEngine:
                 factors.append("Counter-Trend Penalty: Trading SHORT against 15M BULLISH trend (-20 pts)")
 
         # -------------------------------------------------------------
-        # 6. Time-of-Day Filter (Chop penalty / Prime hours bonus)
+        # 6. Time-of-Day & High-Impact News Slippage Guard
         # -------------------------------------------------------------
-        if MarketHours.is_lunch_chop(timestamp) or MarketHours.is_opening_noise(timestamp):
-            score = max(0, score - 15)
-            factors.append("Penalty: Low-volume chop / open noise window")
-        elif MarketHours.is_prime_window(timestamp):
-            score = min(100, score + 5)
-            factors.append("Bonus: Prime institutional trading hours")
+        if exchange == "BINANCE":
+            if MarketHours.session_phase(timestamp, exchange="BINANCE") == "BTC_ASIA_MORNING_PRIME":
+                score = min(100, score + 10)
+                factors.append("Bonus: BTC Master Guide prime window (00:00–14:30 IST)")
+        elif exchange == "MCX":
+            if MarketHours.session_phase(timestamp, exchange="MCX") == "US_NYMEX_PEAK_HOURS":
+                score = min(100, score + 10)
+                factors.append("Bonus: US NYMEX peak Crude liquidity window")
+        else:
+            if MarketHours.is_lunch_chop(timestamp) or MarketHours.is_opening_noise(timestamp):
+                score = max(0, score - 15)
+                factors.append("Penalty: Low-volume chop / open noise window")
+            elif MarketHours.is_prime_window(timestamp):
+                score = min(100, score + 5)
+                factors.append("Bonus: Prime institutional trading hours")
+
+        if news_caution:
+            score = max(0, score - 20)
+            factors.append("High-Impact News Caution: Slippage risk active (-20 pts)")
 
         score = max(0, min(100, score))
 

@@ -44,6 +44,8 @@ class LVNZone:
     role: str = "SUPPORT"       # "SUPPORT" (tested from above) or "RESISTANCE" (tested from below)
     tested_count: int = 0
     last_tested_at: Optional[datetime] = None
+    is_broken: bool = False     # Invalidation: price accepted beyond node for >2 candles
+    consecutive_candles_inside: int = 0
 
     def contains_or_near(self, price: float, tolerance: float = 3.0) -> bool:
         """Checks if a price is within the LVN zone bounds or within tolerance."""
@@ -84,6 +86,10 @@ class FootprintBar:
     finished_auction_low: bool  # 0 print on extreme ask/right
     buy_imbalances: List[Tuple[float, float, float]] = field(default_factory=list)   # (price, ask_vol, bid_vol_diag)
     sell_imbalances: List[Tuple[float, float, float]] = field(default_factory=list)  # (price, bid_vol, ask_vol_diag)
+    stacked_buy_imbalance: bool = False  # >= 3 contiguous price levels with >= 300% buy imbalance
+    stacked_sell_imbalance: bool = False # >= 3 contiguous price levels with >= 300% sell imbalance
+    stacked_buy_levels: List[float] = field(default_factory=list)
+    stacked_sell_levels: List[float] = field(default_factory=list)
     levels: Dict[float, Dict[str, float]] = field(default_factory=dict)             # price -> {bid, ask, delta}
 
 
@@ -465,6 +471,38 @@ class FootprintBarAggregator:
             elif ask_upper == 0 and bid_lower >= 15:
                 bar.sell_imbalances.append((lower_p, bid_lower, 0.0))
 
+        # Stacked Imbalance Detection (>= 3 contiguous price levels with imbalance)
+        # As established in Module 4 Orderflow: Stacked imbalances reveal institutional initiative
+        buy_imb_levels = sorted([imb[0] for imb in bar.buy_imbalances])
+        curr_streak = []
+        for p in buy_imb_levels:
+            if not curr_streak or abs(p - curr_streak[-1] - self.bin_size) < 1e-4:
+                curr_streak.append(p)
+            else:
+                if len(curr_streak) >= 3:
+                    bar.stacked_buy_imbalance = True
+                    bar.stacked_buy_levels = list(curr_streak)
+                    break
+                curr_streak = [p]
+        if len(curr_streak) >= 3:
+            bar.stacked_buy_imbalance = True
+            bar.stacked_buy_levels = list(curr_streak)
+
+        sell_imb_levels = sorted([imb[0] for imb in bar.sell_imbalances])
+        curr_streak = []
+        for p in sell_imb_levels:
+            if not curr_streak or abs(p - curr_streak[-1] - self.bin_size) < 1e-4:
+                curr_streak.append(p)
+            else:
+                if len(curr_streak) >= 3:
+                    bar.stacked_sell_imbalance = True
+                    bar.stacked_sell_levels = list(curr_streak)
+                    break
+                curr_streak = [p]
+        if len(curr_streak) >= 3:
+            bar.stacked_sell_imbalance = True
+            bar.stacked_sell_levels = list(curr_streak)
+
 
 class FRVPLVNEngine:
     """
@@ -539,6 +577,28 @@ class FRVPLVNEngine:
                 return lvn
         return None
 
+    def check_cvd_expansion(self, direction: str) -> Tuple[bool, str]:
+        """
+        Module 4 Video 1: Cumulative Delta (CVD) trend continuation.
+        E.g. CVD continuously expanding: +455 -> +490 -> +550 -> +800 -> +900.
+        Signals institutional aggression and high conviction to hold runner towards TP2.
+        """
+        if len(self.recent_bars) < 2:
+            return False, ""
+
+        deltas = [b.cumulative_delta for b in self.recent_bars[-3:]]
+        if len(deltas) >= 3:
+            if direction == "LONG" and deltas[2] > deltas[1] > deltas[0]:
+                return True, f"CVD Expanding Bullish ({deltas[0]:,.0f} ➔ {deltas[1]:,.0f} ➔ {deltas[2]:,.0f})"
+            elif direction == "SHORT" and deltas[2] < deltas[1] < deltas[0]:
+                return True, f"CVD Expanding Bearish ({deltas[0]:,.0f} ➔ {deltas[1]:,.0f} ➔ {deltas[2]:,.0f})"
+        elif len(deltas) == 2:
+            if direction == "LONG" and deltas[1] > deltas[0]:
+                return True, f"CVD Expanding Bullish ({deltas[0]:,.0f} ➔ {deltas[1]:,.0f})"
+            elif direction == "SHORT" and deltas[1] < deltas[0]:
+                return True, f"CVD Expanding Bearish ({deltas[0]:,.0f} ➔ {deltas[1]:,.0f})"
+        return False, ""
+
     def on_tick(
         self,
         timestamp: datetime,
@@ -556,6 +616,31 @@ class FRVPLVNEngine:
             self.recent_bars.append(completed_bar)
             if len(self.recent_bars) > 20:
                 self.recent_bars.pop(0)
+
+            # Course Rule: Dynamic LVN Invalidation & Role Flip
+            # If price accepts inside/beyond an LVN for >2 consecutive bars, mark as broken & flip role
+            for l_node in self.active_lvns:
+                if l_node.is_broken:
+                    continue
+                if l_node.role == "SUPPORT":
+                    if completed_bar.close < l_node.price_low:
+                        l_node.consecutive_candles_inside += 1
+                    else:
+                        l_node.consecutive_candles_inside = 0
+                elif l_node.role == "RESISTANCE":
+                    if completed_bar.close > l_node.price_high:
+                        l_node.consecutive_candles_inside += 1
+                    else:
+                        l_node.consecutive_candles_inside = 0
+
+                if l_node.consecutive_candles_inside >= 2:
+                    l_node.is_broken = True
+                    old_role = l_node.role
+                    l_node.role = "RESISTANCE" if old_role == "SUPPORT" else "SUPPORT"
+                    logger.warning(
+                        f"[LVN INVALIDATION & FLIP] LVN {l_node.center_price:.2f} broken after 2 consecutive closes beyond. "
+                        f"Flipped from {old_role} to {l_node.role}."
+                    )
 
         # ─── Strict SOP Rule 1: Location-First (Strict Waiting Rule) ───────────
         # Check if price physically touches a marked LVN zone
@@ -615,18 +700,16 @@ class FRVPLVNEngine:
             return None
 
         # Determine directional intent:
-        # Is price testing LVN from above (Support bounce towards POC)
-        # or testing LVN from below (Resistance rejection towards POC)?
+        # Is price testing LVN as Support (bounce UP towards POC) or Resistance (rejection DOWN towards POC)?
         poc = self.profile.poc
         
-        # If LVN is below POC -> Rejection should bounce UP towards POC (LONG)
-        # If LVN is above POC -> Rejection should bounce DOWN towards POC (SHORT)
-        if lvn.center_price < poc:
-            direction = "LONG"
-            rejection_side = "SUPPORT_BOUNCE"
-        else:
+        # If node role is set, respect it; otherwise establish from POC orientation
+        if lvn.role == "RESISTANCE" or (not lvn.is_broken and lvn.center_price > poc):
             direction = "SHORT"
             rejection_side = "RESISTANCE_REJECTION"
+        else:
+            direction = "LONG"
+            rejection_side = "SUPPORT_BOUNCE"
 
         confirmations = []
         score = 0
@@ -676,10 +759,24 @@ class FRVPLVNEngine:
                     confirmations.append(f"Bearish Delta Divergence (Price Higher High, Delta Lower: {curr_bar.delta:,.0f} vs {prev_bar.delta:,.0f})")
                     score += 30
 
-        # ── 3. Diagonal Imbalance (>= 300% ratio) ─────────────────────────────
+        # ── 3. Diagonal & Stacked Imbalance (>= 300% ratio) ───────────────────
+        # Module 4 Video 1: Stacked diagonal imbalances (>= 3 adjacent levels) show massive institutional initiative
         imbalance_confirmed = False
         if curr_bar:
-            if direction == "LONG" and curr_bar.buy_imbalances:
+            # Stacked Imbalance Check
+            if direction == "LONG" and (curr_bar.stacked_buy_imbalance or (prev_bar and prev_bar.stacked_buy_imbalance)):
+                imbalance_confirmed = True
+                lvls = curr_bar.stacked_buy_levels or (prev_bar.stacked_buy_levels if prev_bar else [])
+                lvls_str = ", ".join(f"{p:.2f}" for p in lvls) if lvls else "3+ levels"
+                confirmations.append(f"Stacked Buy Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Initiative")
+                score += 30
+            elif direction == "SHORT" and (curr_bar.stacked_sell_imbalance or (prev_bar and prev_bar.stacked_sell_imbalance)):
+                imbalance_confirmed = True
+                lvls = curr_bar.stacked_sell_levels or (prev_bar.stacked_sell_levels if prev_bar else [])
+                lvls_str = ", ".join(f"{p:.2f}" for p in lvls) if lvls else "3+ levels"
+                confirmations.append(f"Stacked Sell Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Hammering")
+                score += 30
+            elif direction == "LONG" and curr_bar.buy_imbalances:
                 imbalance_confirmed = True
                 top_imb = curr_bar.buy_imbalances[-1]
                 confirmations.append(f"Diagonal Buying Imbalance >= 300% at {top_imb[0]:.2f} (Aggressive buyers stepping in)")
@@ -690,7 +787,27 @@ class FRVPLVNEngine:
                 confirmations.append(f"Diagonal Selling Imbalance >= 300% at {top_imb[0]:.2f} (Aggressive sellers hammering down)")
                 score += 25
 
-        # ── 4. Finished Auction Signal ────────────────────────────────────────
+        # ── 4. Value Area Sweep & Reclaim ─────────────────────────────────────
+        # Module 2 Video 3: Liquidity sweep outside Value Area into LVN followed by immediate reclaim
+        va_sweep_confirmed = False
+        if curr_bar and self.profile:
+            if direction == "LONG" and curr_bar.low <= self.profile.val and curr_bar.close >= self.profile.val:
+                va_sweep_confirmed = True
+                confirmations.append(f"VAL Liquidity Sweep & Reclaim (Wicked to {curr_bar.low:.2f}, closed back above VAL {self.profile.val:.2f})")
+                score += 25
+            elif direction == "SHORT" and curr_bar.high >= self.profile.vah and curr_bar.close <= self.profile.vah:
+                va_sweep_confirmed = True
+                confirmations.append(f"VAH Liquidity Sweep & Rejection (Spiked to {curr_bar.high:.2f}, closed back below VAH {self.profile.vah:.2f})")
+                score += 25
+
+        # ── 5. Cumulative Delta (CVD) Trend Continuation ──────────────────────
+        # Module 4 Video 1: Trend continuation when CVD expands steadily in trade direction
+        cvd_expanding, cvd_msg = self.check_cvd_expansion(direction)
+        if cvd_expanding:
+            confirmations.append(f"Cumulative Delta Expansion: {cvd_msg} — Institutional Trend Holding")
+            score += 20
+
+        # ── 6. Finished Auction Signal ────────────────────────────────────────
         finished_auction_confirmed = False
         if curr_bar:
             if direction == "LONG" and curr_bar.finished_auction_low:
@@ -741,6 +858,7 @@ class FRVPLVNEngine:
             f"Target 2 (HVN): {tp2:.2f} (R:R {rr_tp2}) [Value Area Boundary / Macro Node]\n\n"
             f"🔬 Verified Orderflow Confirmations (At LVN Tap):\n" +
             "\n".join([f"  ✅ {c}" for c in confirmations]) +
+            (f"\n\n📈 Institutional Trailing SOP: CVD expanding with trend. Move Stop-Loss to Breakeven at TP1 and trail runner to TP2 ({tp2:.2f})." if cvd_expanding else "") +
             f"\n\n⚠️ Invalidation Rule: If price accepts inside LVN for >2 candles without rejecting, structural thesis is invalidated."
         )
 
@@ -757,6 +875,7 @@ class FRVPLVNEngine:
             "reward_tp1": reward_tp1,
             "risk_reward": rr_tp1,
             "risk_reward_tp2": rr_tp2,
+            "cvd_expansion": cvd_expanding,
             "lvn_zone": {
                 "center": lvn.center_price,
                 "low": lvn.price_low,

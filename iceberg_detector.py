@@ -81,7 +81,9 @@ class IcebergAbsorptionDetector:
 
     def check_sliced_order(self, symbol: str = "NSE:NIFTY-I", min_slices: int = 5) -> dict | None:
         """
-        Detects if multiple recurring orders of similar size executed within 60s (Sliced Iceberg order).
+        Detects if multiple recurring orders of similar size executed within 60s (Sliced Iceberg order),
+        or high-speed algorithmic uniform sweeps (Module 6 Tape Reading SOP: repeated identical fills
+        such as 5+ sweeps of 100 contracts hitting the tape within milliseconds/seconds).
         """
         if len(self.recent_ticks) < min_slices:
             return None
@@ -102,29 +104,47 @@ class IcebergAbsorptionDetector:
         side = target_group[0]["side"]
         start_time = target_group[0]["time"]
         end_time = target_group[-1]["time"]
+        duration_sec = max(1, (end_time - start_time).seconds)
         start_price = target_group[0]["price"]
         end_price = target_group[-1]["price"]
         price_diff = end_price - start_price
 
+        # Check for Algorithmic Uniform Slicing (Module 6 Tape Reading SOP)
+        # Uniformity: variance across slice sizes is very low (< 20% relative standard deviation)
+        vols = [t["vol"] for t in target_group]
+        variance = sum((v - avg_slice) ** 2 for v in vols) / len(vols)
+        std_dev = variance ** 0.5
+        is_algo_uniform = (std_dev / avg_slice) < 0.20 and duration_sec <= 20
+
         # Clear to prevent repeating same alert immediately
         self.recent_ticks.clear()
 
+        read_desc = (
+            "Algorithmic iceberg slicing: rapid uniform fills absorbing liquidity"
+            if is_algo_uniform else
+            ("sellers absorbing / aggressive filling" if side == "SELL" else "buyers absorbing / aggressive filling")
+        )
+
+        header = "⚡ ALGORITHMIC SLICED ICEBERG" if is_algo_uniform else "🧩 SLICED ORDER"
+
         return {
-            "type": "SLICED_ORDER",
+            "type": "ALGORITHMIC_SLICED_ICEBERG" if is_algo_uniform else "SLICED_ORDER",
             "symbol": symbol,
             "action": f"{side} (aggressive)",
-            "window": f"{start_time.strftime('%H:%M:%S')} -> {end_time.strftime('%H:%M:%S')} ({(end_time - start_time).seconds}s)",
+            "window": f"{start_time.strftime('%H:%M:%S')} -> {end_time.strftime('%H:%M:%S')} ({duration_sec}s)",
             "slices": f"{len(target_group)} x avg {avg_slice:,} = {total_vol:,} units",
+            "is_algo_uniform": is_algo_uniform,
             "price_move": f"{start_price:.2f} -> {end_price:.2f} ({price_diff:+.2f} pts)",
-            "read": "sellers absorbing / aggressive filling" if side == "SELL" else "buyers absorbing / aggressive filling",
+            "read": read_desc,
             "formatted_message": (
-                f"🧩 SLICED ORDER - hidden {'seller' if side == 'SELL' else 'buyer'}\n"
+                f"{header} - hidden institutional {'seller' if side == 'SELL' else 'buyer'}\n"
                 f"Symbol : {symbol}\n"
                 f"Action : {side} (aggressive)\n"
-                f"Window : {start_time.strftime('%H:%M:%S')} -> {end_time.strftime('%H:%M:%S')}\n"
-                f"Slices : {len(target_group)} x avg {avg_slice:,} = {total_vol:,} units\n"
+                f"Window : {start_time.strftime('%H:%M:%S')} -> {end_time.strftime('%H:%M:%S')} ({duration_sec}s)\n"
+                f"Slices : {len(target_group)} x avg {avg_slice:,} = {total_vol:,} units" +
+                (f" (Uniform algo slices ±{std_dev:.0f})" if is_algo_uniform else "") + "\n"
                 f"Price  : {start_price:.2f} -> {end_price:.2f} ({price_diff:+.2f} pts)\n"
-                f"Read   : strong orderflow footprint execution"
+                f"Read   : {read_desc}"
             )
         }
 

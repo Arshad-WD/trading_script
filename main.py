@@ -172,6 +172,7 @@ def run_simulation():
                     "stop_loss": lvn_signal.get("stop_loss") if lvn_signal else None,
                     "target_1": lvn_signal.get("target_1") if lvn_signal else None,
                     "target_2": lvn_signal.get("target_2") if lvn_signal else None,
+                    "checklist": lvn_signal.get("checklist") if lvn_signal else None,
                 }
 
             # Update Lead-Lag Monitor

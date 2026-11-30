@@ -366,7 +366,7 @@ def run_frvp_historical_backtest(
     """
     import json
     import config
-    from frvp_lvn_engine import FixedRangeVolumeProfile, LVNZone
+    from frvp_lvn_engine import FixedRangeVolumeProfile, LVNZone, synthesize_candle_footprint
 
     targets = ["NIFTY", "CRUDEOIL", "BTC"] if symbol.upper() == "ALL" else [symbol.upper()]
     need_angel = any(t in ("NIFTY", "CRUDEOIL") for t in targets)
@@ -622,20 +622,43 @@ def run_frvp_historical_backtest(
                 mtf_trend = "BULLISH" if c_close > ema9 > ema21 else ("BEARISH" if c_close < ema9 < ema21 else "NEUTRAL")
 
                 curr_sym_sign = "$" if is_btc else "₹"
+                curr_footprint = synthesize_candle_footprint(candle, bin_size=bin_size)
+                prev_candle = session_candles[c_idx - 1] if c_idx > 0 else None
+                prev_footprint = synthesize_candle_footprint(prev_candle, bin_size=bin_size) if prev_candle else None
 
                 for n in nodes:
                     lvn = n["lvn"]
 
                     if n["role"] == "SUPPORT":
+                        # Checklist Item 1: Is Market on LVN? (Mandatory)
                         if not ((lvn.price_low - bin_size * 1.2) <= c_low <= (lvn.price_high + bin_size * 1.2)):
                             continue
+
+                        # Checklist Item 2: Auction Finished? (Mandatory - 0 print at extreme low)
+                        auction_finished = curr_footprint.finished_auction_low or (prev_footprint and prev_footprint.finished_auction_low)
+                        if not auction_finished:
+                            continue
+
+                        # Checklist Item 3: Stacked Imbalance? (Mandatory - >=3 contiguous levels @ 300%)
+                        stacked_imb = curr_footprint.stacked_buy_imbalance or (prev_footprint and prev_footprint.stacked_buy_imbalance)
+                        if not stacked_imb:
+                            continue
+
+                        # Checklist Item 4: Is Delta Positive? (Mandatory)
+                        delta_val = c_delta if c_delta is not None else curr_footprint.delta
+                        if delta_val <= 0:
+                            continue
+
+                        # Checklist Item 5: Absorption at Node (Volume Confirmation)
+                        vol_ok = c_vol >= (avg_vol * (1.0 if is_btc else 1.05))
+
                         close_pos = (c_close - c_low) / rng
                         is_rej = (c_close >= lvn.price_low) and (c_close >= c_open) and (close_pos >= 0.55)
-                        vol_ok = c_vol >= (avg_vol * (1.0 if is_btc else 1.05))
                         val_sweep = (c_low <= profile.val and c_close >= profile.val)
-                        delta_ok = (c_delta is None or c_delta > 0)
-                        if not (((is_rej and vol_ok) or (val_sweep and close_pos >= 0.55 and vol_ok)) and delta_ok):
+
+                        if not (((is_rej and vol_ok) or (val_sweep and close_pos >= 0.55 and vol_ok))):
                             continue
+
                         if "D-Shape" in shape and not val_sweep:
                             continue
                         if not is_btc and "b-Shape" in shape and mtf_trend != "BULLISH" and not val_sweep:
@@ -680,6 +703,7 @@ def run_frvp_historical_backtest(
                             "pts": trade_res["pts"],
                             "pnl_inr": round(trade_res["pts"] * lot_size, 2),
                             "held_bars": trade_res["held_bars"],
+                            "checklist": "4/4 Mandatory MET (LVN+Auction+Imbalance+Delta)"
                         }
                         trades.append(trade_record)
                         busy_until_idx = c_idx + trade_res["held_bars"]
@@ -689,15 +713,35 @@ def run_frvp_historical_backtest(
                         break
 
                     else:  # RESISTANCE
+                        # Checklist Item 1: Is Market on LVN? (Mandatory)
                         if not ((lvn.price_low - bin_size * 1.2) <= c_high <= (lvn.price_high + bin_size * 1.2)):
                             continue
+
+                        # Checklist Item 2: Auction Finished? (Mandatory - 0 print at extreme high)
+                        auction_finished = curr_footprint.finished_auction_high or (prev_footprint and prev_footprint.finished_auction_high)
+                        if not auction_finished:
+                            continue
+
+                        # Checklist Item 3: Stacked Imbalance? (Mandatory - >=3 contiguous levels @ 300%)
+                        stacked_imb = curr_footprint.stacked_sell_imbalance or (prev_footprint and prev_footprint.stacked_sell_imbalance)
+                        if not stacked_imb:
+                            continue
+
+                        # Checklist Item 4: Is Delta Negative? (Mandatory)
+                        delta_val = c_delta if c_delta is not None else curr_footprint.delta
+                        if delta_val >= 0:
+                            continue
+
+                        # Checklist Item 5: Absorption (Optional Confidence Booster)
+                        vol_ok = c_vol >= (avg_vol * (1.0 if is_btc else 1.05))
+
                         close_pos = (c_high - c_close) / rng
                         is_rej = (c_close <= lvn.price_high) and (c_close <= c_open) and (close_pos >= 0.55)
-                        vol_ok = c_vol >= (avg_vol * (1.0 if is_btc else 1.05))
                         vah_sweep = (c_high >= profile.vah and c_close <= profile.vah)
-                        delta_ok = (c_delta is None or c_delta < 0)
-                        if not (((is_rej and vol_ok) or (vah_sweep and close_pos >= 0.55 and vol_ok)) and delta_ok):
+
+                        if not (((is_rej and vol_ok) or (vah_sweep and close_pos >= 0.55 and vol_ok))):
                             continue
+
                         if "D-Shape" in shape and not vah_sweep:
                             continue
                         if not is_btc and "P-Shape" in shape and mtf_trend != "BEARISH" and not vah_sweep:
@@ -742,6 +786,7 @@ def run_frvp_historical_backtest(
                             "pts": trade_res["pts"],
                             "pnl_inr": round(trade_res["pts"] * lot_size, 2),
                             "held_bars": trade_res["held_bars"],
+                            "checklist": "4/4 Mandatory MET (LVN+Auction+Imbalance+Delta)"
                         }
                         trades.append(trade_record)
                         busy_until_idx = c_idx + trade_res["held_bars"]
@@ -755,19 +800,28 @@ def run_frvp_historical_backtest(
 
 def _simulate_trade_candles(candles: list, entry: float, sl: float, tp1: float, tp2: float, direction: str) -> dict:
     """
-    Simulates institutional trade execution per Module 4 Course SOP:
-    - 50% position booked at TP1 (POC magnet)
-    - Stop-Loss moved to Breakeven once TP1 is hit
-    - 50% runner trails towards TP2 (Macro HVN / Value Area boundary) with zero downside risk
+    Simulates institutional trade execution per Satyam Sharma SOP (Steps 11-13):
+    - Step 12: Exit half (50%) at 1:2 R:R (TP1) and move Stop-Loss to CTC (Cost-to-Cost / Breakeven).
+    - Step 13: Hold remaining 50% runner while Cumulative Delta stays on trade side.
+    - If CVD reverses or opposing orderflow aggression emerges, exit runner at current candle close.
+    - If price reaches TP2, exit full remaining position.
     """
     if not candles:
         return {"result": "EOD_EXIT", "exit_price": entry, "pts": 0.0, "held_bars": 0}
 
     tp1_hit = False
+    runner_cum_delta = 0.0
 
     for idx, c in enumerate(candles):
         h = c["high"]
         l = c["low"]
+        cl = c["close"]
+        c_delta = c.get("delta")
+        if c_delta is None:
+            # Synthetic delta from candle close position and volume
+            rng = max(0.01, h - l)
+            c_pos = (cl - l) / rng
+            c_delta = c["volume"] * (2.0 * c_pos - 1.0) * 0.6
 
         if direction == "LONG":
             if not tp1_hit:
@@ -775,22 +829,30 @@ def _simulate_trade_candles(candles: list, entry: float, sl: float, tp1: float, 
                 if l <= sl:
                     pts = -(entry - sl)
                     return {"result": "LOSS_SL", "exit_price": sl, "pts": round(pts, 2), "held_bars": idx + 1}
-                # Check TP1 hit
+                # Check TP1 hit (at least 1:2 R:R)
                 if h >= tp1:
                     tp1_hit = True
-                    # Trailing SOP: Move SL to Breakeven
+                    # Satyam Sharma Step 12: Move SL to CTC (Cost-to-Cost / Breakeven)
                     sl = entry
+                    runner_cum_delta = max(0.0, float(c_delta))
                     # Check if this candle also tapped TP2
                     if h >= tp2:
                         pts = round(0.5 * (tp1 - entry) + 0.5 * (tp2 - entry), 2)
                         return {"result": "WIN_TP2", "exit_price": tp2, "pts": pts, "held_bars": idx + 1}
             else:
-                # Runner phase: SL is locked at Breakeven
+                # Runner phase: SL is locked at CTC (Cost-to-Cost)
+                runner_cum_delta += float(c_delta)
+
+                # Satyam Sharma Step 13: Hold rest till cum delta on trade side. Exit runner if CVD flips.
+                if runner_cum_delta < -0.2 * c["volume"] and cl < tp1:
+                    pts = round(0.5 * (tp1 - entry) + 0.5 * max(0.0, cl - entry), 2)
+                    return {"result": "WIN_CVD_EXIT", "exit_price": cl, "pts": pts, "held_bars": idx + 1}
+
                 if h >= tp2:
                     pts = round(0.5 * (tp1 - entry) + 0.5 * (tp2 - entry), 2)
                     return {"result": "WIN_TP2", "exit_price": tp2, "pts": pts, "held_bars": idx + 1}
                 if l <= sl:
-                    # Runner stopped out at Breakeven
+                    # Runner stopped out at Breakeven (CTC)
                     pts = round(0.5 * (tp1 - entry), 2)
                     return {"result": "WIN_TP1", "exit_price": entry, "pts": pts, "held_bars": idx + 1}
 
@@ -800,22 +862,30 @@ def _simulate_trade_candles(candles: list, entry: float, sl: float, tp1: float, 
                 if h >= sl:
                     pts = -(sl - entry)
                     return {"result": "LOSS_SL", "exit_price": sl, "pts": round(pts, 2), "held_bars": idx + 1}
-                # Check TP1 hit
+                # Check TP1 hit (at least 1:2 R:R)
                 if l <= tp1:
                     tp1_hit = True
-                    # Trailing SOP: Move SL to Breakeven
+                    # Satyam Sharma Step 12: Move SL to CTC (Cost-to-Cost / Breakeven)
                     sl = entry
+                    runner_cum_delta = min(0.0, float(c_delta))
                     # Check if this candle also tapped TP2
                     if l <= tp2:
                         pts = round(0.5 * (entry - tp1) + 0.5 * (entry - tp2), 2)
                         return {"result": "WIN_TP2", "exit_price": tp2, "pts": pts, "held_bars": idx + 1}
             else:
-                # Runner phase: SL is locked at Breakeven
+                # Runner phase: SL is locked at CTC (Cost-to-Cost)
+                runner_cum_delta += float(c_delta)
+
+                # Satyam Sharma Step 13: Hold rest till cum delta on trade side. Exit runner if CVD flips.
+                if runner_cum_delta > 0.2 * c["volume"] and cl > tp1:
+                    pts = round(0.5 * (entry - tp1) + 0.5 * max(0.0, entry - cl), 2)
+                    return {"result": "WIN_CVD_EXIT", "exit_price": cl, "pts": pts, "held_bars": idx + 1}
+
                 if l <= tp2:
                     pts = round(0.5 * (entry - tp1) + 0.5 * (entry - tp2), 2)
                     return {"result": "WIN_TP2", "exit_price": tp2, "pts": pts, "held_bars": idx + 1}
                 if h >= sl:
-                    # Runner stopped out at Breakeven
+                    # Runner stopped out at Breakeven (CTC)
                     pts = round(0.5 * (entry - tp1), 2)
                     return {"result": "WIN_TP1", "exit_price": entry, "pts": pts, "held_bars": idx + 1}
 

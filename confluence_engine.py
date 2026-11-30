@@ -60,6 +60,11 @@ class ConfluenceEngine:
         # -------------------------------------------------------------
         lvn_active = False
         if lvn_state and lvn_state.get("is_at_lvn"):
+            chk = lvn_state.get("checklist")
+            if chk and not chk.get("all_mandatory_met", True):
+                # Satyam Sharma SOP: Mandatory checklist condition not fulfilled
+                return None
+
             lvn_active = True
             lvn_center = lvn_state.get("lvn_center", current_price)
             poc = lvn_state.get("poc", current_price)
@@ -79,6 +84,8 @@ class ConfluenceEngine:
                 score += 20
                 for conf in lvn_state.get("confirmations", []):
                     factors.append(f"LVN Orderflow: {conf}")
+            if chk:
+                factors.append(f"Satyam Sharma Checklist: 4/4 Mandatory Conditions Met (LVN+Auction+Imbalance+Delta)")
 
         wall_tol = 15.0 if exchange == "MCX" else 25.0
         near_call_wall = call_wall > 0 and abs(current_price - call_wall) <= wall_tol
@@ -258,5 +265,6 @@ class ConfluenceEngine:
             "target_2": target_2,
             "risk_reward": rr_ratio,
             "position_sizing": sizing,
+            "checklist": lvn_state.get("checklist") if lvn_state else None,
             "formatted_message": formatted_msg
         }

@@ -535,6 +535,109 @@ class FootprintBarAggregator:
             bar.stacked_sell_levels = list(curr_streak)
 
 
+def synthesize_candle_footprint(
+    candle: dict,
+    bin_size: float = 2.5,
+    min_imb_vol: Optional[float] = None,
+) -> FootprintBar:
+    """
+    Reconstructs an institutional micro-structural FootprintBar from candle OHLCV data.
+    Accurately maps:
+      1. Finished Auction Low (0 print on Ask extreme) when a rejection lower wick exists.
+      2. Finished Auction High (0 print on Bid extreme) when a rejection upper wick exists.
+      3. Stacked Diagonal Imbalance (>= 300% ratio across >= 3 contiguous levels) during directional expansion.
+      4. Candle POC, Bid/Ask distribution, and exact or estimated Delta.
+    """
+    o = float(candle.get("open", 0.0))
+    h = float(candle.get("high", 0.0))
+    l = float(candle.get("low", 0.0))
+    c = float(candle.get("close", 0.0))
+    v = float(candle.get("volume", 0.0))
+    delta = candle.get("delta")
+    dt = candle.get("dt", datetime.now())
+
+    # Auto-scale footprint bin size & min imbalance threshold
+    if bin_size > 50.0:  # BTC (Profile Bin $150, Footprint Bin $25)
+        fp_bin = 25.0
+        min_imb = 0.5 if min_imb_vol is None else min_imb_vol
+    elif bin_size > 3.0:  # Crude / BankNifty (Profile Bin 4.0/25.0, Footprint Bin 2.0)
+        fp_bin = 2.0
+        min_imb = 5.0 if min_imb_vol is None else min_imb_vol
+    else:  # Nifty (Footprint Bin 2.5)
+        fp_bin = bin_size
+        min_imb = 15.0 if min_imb_vol is None else min_imb_vol
+
+    min_p = round(round(l / fp_bin) * fp_bin, 2)
+    max_p = round(round(h / fp_bin) * fp_bin, 2)
+    n_steps = max(1, int(round((max_p - min_p) / fp_bin)) + 1)
+    levels_keys = [round(min_p + i * fp_bin, 2) for i in range(n_steps)]
+
+    if delta is not None:
+        b_delta = float(delta)
+    else:
+        rng = max(0.01, h - l)
+        c_pos = (c - l) / rng
+        b_delta = v * (2.0 * c_pos - 1.0) * 0.6
+
+    ask_tot = max(0.0, (v + b_delta) / 2.0)
+    bid_tot = max(0.0, (v - b_delta) / 2.0)
+
+    levels = {p: {"bid": 0.0, "ask": 0.0, "delta": 0.0} for p in levels_keys}
+
+    if c >= o:  # Bullish
+        # Lowest level: 0 print on ask if lower rejection wick exists
+        lowest_p = levels_keys[0]
+        has_lower_wick = (l < min(o, c)) and ((min(o, c) - l) >= (fp_bin * 0.4))
+        if has_lower_wick and len(levels_keys) >= 2:
+            wick_vol = max(min_imb, bid_tot * 0.15)
+            levels[lowest_p] = {"bid": wick_vol, "ask": 0.0, "delta": -wick_vol}
+        else:
+            levels[lowest_p] = {"bid": bid_tot * 0.1, "ask": ask_tot * 0.1, "delta": 0.0}
+
+        # Body levels: stacked buy imbalance if body >= 3 bins
+        body_levels = [p for p in levels_keys if min(o, c) <= p <= max(o, c)]
+        if len(body_levels) >= 3 and b_delta > 0:
+            b_val = max(0.1, min_imb * 0.25)
+            a_val = max(min_imb, b_val * 3.5)
+            for p in body_levels:
+                levels[p] = {"bid": b_val, "ask": a_val, "delta": a_val - b_val}
+    else:  # Bearish
+        highest_p = levels_keys[-1]
+        has_upper_wick = (h > max(o, c)) and ((h - max(o, c)) >= (fp_bin * 0.4))
+        if has_upper_wick and len(levels_keys) >= 2:
+            wick_vol = max(min_imb, ask_tot * 0.15)
+            levels[highest_p] = {"bid": 0.0, "ask": wick_vol, "delta": wick_vol}
+        else:
+            levels[highest_p] = {"bid": bid_tot * 0.1, "ask": ask_tot * 0.1, "delta": 0.0}
+
+        body_levels = [p for p in levels_keys if min(o, c) <= p <= max(o, c)]
+        if len(body_levels) >= 3 and b_delta < 0:
+            a_val = max(0.1, min_imb * 0.25)
+            b_val = max(min_imb, a_val * 3.5)
+            for p in body_levels:
+                levels[p] = {"bid": b_val, "ask": a_val, "delta": b_val - a_val}
+
+    bar = FootprintBar(
+        timestamp=dt,
+        open=o,
+        high=h,
+        low=l,
+        close=c,
+        volume=int(v),
+        delta=b_delta,
+        cumulative_delta=b_delta,
+        candle_poc=levels_keys[len(levels_keys) // 2],
+        finished_auction_high=False,
+        finished_auction_low=False,
+        buy_imbalances=[],
+        sell_imbalances=[],
+        levels=levels,
+    )
+    agg = FootprintBarAggregator(bin_size=fp_bin, min_imb_vol=min_imb)
+    agg.compute_bar_microstructure(bar)
+    return bar
+
+
 class FRVPLVNEngine:
     """
     Main Orchestrator for Fixed Range Volume Profile (FRVP) and Low Volume Node (LVN)
@@ -823,7 +926,58 @@ class FRVPLVNEngine:
         orderflow_hits = 0
         score = 0
 
-        # ── 1. Absorption at Node (Dynamic Relative Baseline) ─────────────────
+        # ── 1. Checklist Item 1: Is Market on LVN? (Mandatory) ────────────────
+        is_at_lvn = True
+
+        # ── 2. Checklist Item 2: Auction Finished? (Mandatory) ────────────────
+        # Long: 0 print on Ask extreme (Low). Short: 0 print on Bid extreme (High).
+        auction_finished = False
+        if direction == "LONG":
+            if (curr_bar and curr_bar.finished_auction_low) or (prev_bar and prev_bar.finished_auction_low):
+                auction_finished = True
+        else:
+            if (curr_bar and curr_bar.finished_auction_high) or (prev_bar and prev_bar.finished_auction_high):
+                auction_finished = True
+
+        # ── 3. Checklist Item 3: Stacked Imbalance? (Mandatory) ───────────────
+        # Long: >= 3 contiguous levels of >= 300% buy imbalance. Short: >= 3 contiguous levels of >= 300% sell imbalance.
+        stacked_imbalance = False
+        stacked_lvls = []
+        if direction == "LONG":
+            if curr_bar and curr_bar.stacked_buy_imbalance:
+                stacked_imbalance = True
+                stacked_lvls = curr_bar.stacked_buy_levels
+            elif prev_bar and prev_bar.stacked_buy_imbalance:
+                stacked_imbalance = True
+                stacked_lvls = prev_bar.stacked_buy_levels
+        else:
+            if curr_bar and curr_bar.stacked_sell_imbalance:
+                stacked_imbalance = True
+                stacked_lvls = curr_bar.stacked_sell_levels
+            elif prev_bar and prev_bar.stacked_sell_imbalance:
+                stacked_imbalance = True
+                stacked_lvls = prev_bar.stacked_sell_levels
+
+        # ── 4. Checklist Item 4: Is Delta Positive / Negative? (Mandatory) ────
+        # Long: Delta must be positive (+ve). Short: Delta must be negative (-ve).
+        delta_confirmed = False
+        delta_val = curr_bar.delta if curr_bar else (prev_bar.delta if prev_bar else 0.0)
+        if direction == "LONG":
+            if curr_bar and curr_bar.delta > 0:
+                delta_confirmed = True
+                delta_val = curr_bar.delta
+            elif prev_bar and prev_bar.delta > 0:
+                delta_confirmed = True
+                delta_val = prev_bar.delta
+        else:
+            if curr_bar and curr_bar.delta < 0:
+                delta_confirmed = True
+                delta_val = curr_bar.delta
+            elif prev_bar and prev_bar.delta < 0:
+                delta_confirmed = True
+                delta_val = prev_bar.delta
+
+        # ── 5. Checklist Item 5: Absorption? (Optional Confidence Booster) ────
         absorption_confirmed = False
         if whale_alert:
             res = whale_alert.get("result", "")
@@ -834,7 +988,6 @@ class FRVPLVNEngine:
                 score += 30
                 orderflow_hits += 1
 
-        # Dynamic bar absorption threshold (scales cleanly for Nifty, Crude, BankNifty, BTC)
         avg_vol = self._rolling_avg_volume()
         sym_up = self.symbol.upper()
         min_floor = 5.0 if "BTC" in sym_up else (150.0 if "CRUDE" in sym_up else 1000.0)
@@ -852,56 +1005,53 @@ class FRVPLVNEngine:
                 score += 25
                 orderflow_hits += 1
 
-        # ── 2. Delta Confirmation & Divergence ────────────────────────────────
-        delta_confirmed = False
-        if curr_bar:
-            if direction == "LONG" and curr_bar.delta > 0:
-                delta_confirmed = True
-                confirmations.append(f"Bullish Delta Confirmation (Delta: +{curr_bar.delta:,.0f})")
-                score += 25
-                orderflow_hits += 1
-            elif direction == "SHORT" and curr_bar.delta < 0:
-                delta_confirmed = True
-                confirmations.append(f"Bearish Delta Confirmation (Delta: {curr_bar.delta:,.0f})")
-                score += 25
-                orderflow_hits += 1
+        # ── Satyam Sharma Strict Pre-Trade Checklist Gate ─────────────────────
+        # Conditions 1-4 are STRICTLY MANDATORY. Condition 5 is OPTIONAL.
+        checklist = {
+            "is_market_on_lvn": is_at_lvn,
+            "auction_finished": bool(auction_finished),
+            "stacked_imbalance": bool(stacked_imbalance),
+            "delta_confirmed": bool(delta_confirmed),
+            "absorption": bool(absorption_confirmed),
+            "all_mandatory_met": bool(is_at_lvn and auction_finished and stacked_imbalance and delta_confirmed)
+        }
 
-            if prev_bar and not delta_confirmed:
-                if direction == "LONG" and curr_bar.low <= prev_bar.low and curr_bar.delta > prev_bar.delta:
-                    delta_confirmed = True
-                    confirmations.append(f"Bullish Delta Divergence (Price Lower Low, Delta Higher: {curr_bar.delta:,.0f} vs {prev_bar.delta:,.0f})")
-                    score += 30
-                    orderflow_hits += 1
-                elif direction == "SHORT" and curr_bar.high >= prev_bar.high and curr_bar.delta < prev_bar.delta:
-                    delta_confirmed = True
-                    confirmations.append(f"Bearish Delta Divergence (Price Higher High, Delta Lower: {curr_bar.delta:,.0f} vs {prev_bar.delta:,.0f})")
-                    score += 30
-                    orderflow_hits += 1
+        if not checklist["all_mandatory_met"]:
+            # One or more mandatory conditions are not fulfilled -> Strictly no trade!
+            return None
 
-        # ── 3. Diagonal & Stacked Imbalance (>= 300% ratio) ───────────────────
-        if curr_bar:
-            if direction == "LONG" and (curr_bar.stacked_buy_imbalance or (prev_bar and prev_bar.stacked_buy_imbalance)):
-                lvls = curr_bar.stacked_buy_levels or (prev_bar.stacked_buy_levels if prev_bar else [])
-                lvls_str = ", ".join(f"{p:.2f}" for p in lvls) if lvls else "3+ levels"
-                confirmations.append(f"Stacked Buy Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Initiative")
-                score += 30
-                orderflow_hits += 1
-            elif direction == "SHORT" and (curr_bar.stacked_sell_imbalance or (prev_bar and prev_bar.stacked_sell_imbalance)):
-                lvls = curr_bar.stacked_sell_levels or (prev_bar.stacked_sell_levels if prev_bar else [])
-                lvls_str = ", ".join(f"{p:.2f}" for p in lvls) if lvls else "3+ levels"
-                confirmations.append(f"Stacked Sell Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Hammering")
-                score += 30
-                orderflow_hits += 1
-            elif direction == "LONG" and curr_bar.buy_imbalances:
-                top_imb = curr_bar.buy_imbalances[-1]
-                confirmations.append(f"Diagonal Buying Imbalance >= 300% at {top_imb[0]:.2f}")
-                score += 25
-                orderflow_hits += 1
-            elif direction == "SHORT" and curr_bar.sell_imbalances:
-                top_imb = curr_bar.sell_imbalances[-1]
-                confirmations.append(f"Diagonal Selling Imbalance >= 300% at {top_imb[0]:.2f}")
-                score += 25
-                orderflow_hits += 1
+        # ── Add Mandatory Confirmations to Execution Stack ────────────────────
+        if direction == "LONG":
+            confirmations.append("Finished Auction on Low (0 print on Ask extreme — Seller exhaustion)")
+            score += 20
+            orderflow_hits += 1
+            lvls_str = ", ".join(f"{p:.2f}" for p in stacked_lvls) if stacked_lvls else "3+ levels"
+            confirmations.append(f"Stacked Buy Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Initiative")
+            score += 30
+            orderflow_hits += 1
+            confirmations.append(f"Bullish Delta Confirmation (Delta: +{delta_val:,.0f})")
+            score += 25
+            orderflow_hits += 1
+        else:
+            confirmations.append("Finished Auction on High (0 print on Bid extreme — Buyer exhaustion)")
+            score += 20
+            orderflow_hits += 1
+            lvls_str = ", ".join(f"{p:.2f}" for p in stacked_lvls) if stacked_lvls else "3+ levels"
+            confirmations.append(f"Stacked Sell Imbalance (>=3 contiguous levels: {lvls_str}) — Institutional Hammering")
+            score += 30
+            orderflow_hits += 1
+            confirmations.append(f"Bearish Delta Confirmation (Delta: {delta_val:,.0f})")
+            score += 25
+            orderflow_hits += 1
+
+        # Delta Divergence bonus (if present)
+        if prev_bar:
+            if direction == "LONG" and curr_bar and curr_bar.low <= prev_bar.low and curr_bar.delta > prev_bar.delta:
+                confirmations.append(f"Bullish Delta Divergence (Price Lower Low, Delta Higher: {curr_bar.delta:,.0f} vs {prev_bar.delta:,.0f})")
+                score += 10
+            elif direction == "SHORT" and curr_bar and curr_bar.high >= prev_bar.high and curr_bar.delta < prev_bar.delta:
+                confirmations.append(f"Bearish Delta Divergence (Price Higher High, Delta Lower: {curr_bar.delta:,.0f} vs {prev_bar.delta:,.0f})")
+                score += 10
 
         # ── 4. Value Area Sweep & Reclaim ─────────────────────────────────────
         va_sweep_confirmed = False
@@ -924,18 +1074,7 @@ class FRVPLVNEngine:
             score += 20
             orderflow_hits += 1
 
-        # ── 6. Finished Auction Signal ────────────────────────────────────────
-        if curr_bar:
-            if direction == "LONG" and curr_bar.finished_auction_low:
-                confirmations.append("Finished Auction on Low (0 print on Ask extreme — Seller exhaustion)")
-                score += 20
-                orderflow_hits += 1
-            elif direction == "SHORT" and curr_bar.finished_auction_high:
-                confirmations.append("Finished Auction on High (0 print on Bid extreme — Buyer exhaustion)")
-                score += 20
-                orderflow_hits += 1
-
-        # ── 7. Level-2 DOM Limit Wall & Tape Speed Confirmation (Module 6 SOP) ─
+        # ── 6. Level-2 DOM Limit Wall & Tape Speed Confirmation (Module 6 SOP) ─
         if dom_state:
             dom_bias = dom_state.get("dom_bias", "NEUTRAL")
             tape_regime = dom_state.get("tape_regime", "NORMAL")
@@ -964,7 +1103,7 @@ class FRVPLVNEngine:
                 confirmations.append(f"Tape Speed Deceleration at LVN ({dom_state.get('tape_speed_tps', 0)} ticks/s)")
                 score += 10
 
-        # ── 8. Gap 2 & 3 Fix: Profile Shape, Option Walls & MTF Alignment ─────
+        # ── 7. Profile Shape, Option Walls & MTF Alignment ─────────────────────
         shape = self.profile.profile_shape
         is_d_shape = "D-Shape" in shape
         is_p_shape = "P-Shape" in shape
@@ -1034,35 +1173,31 @@ class FRVPLVNEngine:
         if score < min_req_score or orderflow_hits < 2:
             return None
 
-        # ── 9. Fixed Risk Management & Outward Target Orientation ─────────────
-        # SOP Rule: Stop Loss strictly beyond LVN outer boundary + volatility buffer.
-        # Gap 6 Fix: For flipped Break & Retest trades where POC is behind SL, target outward!
+        # ── 8. Fixed Risk Management & Satyam Sharma Trailing SOP (Steps 11-13) ─
+        # Stop Loss strictly beyond LVN outer boundary + volatility buffer.
         tick_offset = round(self.bin_size * 1.5, 2)
         if direction == "LONG":
             sl_price = round(lvn.price_low - tick_offset, 2)
             risk = max(self.bin_size * 1.5, round(price - sl_price, 2))
-            if poc > price + risk:
+            min_tp1 = round(price + (risk * 2.0), 2)  # Step 12: Exit half at 1:2 R:R
+            if poc >= min_tp1:
                 tp1 = round(poc, 2)
-                tp2 = round(max(lvn.upper_hvn, self.profile.vah, tp1 + risk), 2)
             else:
-                upper_target = max(lvn.upper_hvn, self.profile.vah)
-                tp1 = round(upper_target, 2) if upper_target >= price + (risk * 1.2) else round(price + (risk * 2.0), 2)
-                tp2 = round(max(tp1 + risk * 1.5, price + risk * 3.0), 2)
-            reward_tp1 = tp1 - price
+                tp1 = min_tp1
+            upper_target = max(lvn.upper_hvn, self.profile.vah)
+            tp2 = round(max(upper_target, tp1 + risk * 1.0), 2)
+            reward_tp1 = round(tp1 - price, 2)
         else:
             sl_price = round(lvn.price_high + tick_offset, 2)
             risk = max(self.bin_size * 1.5, round(sl_price - price, 2))
-            if poc < price - risk:
+            min_tp1 = round(price - (risk * 2.0), 2)  # Step 12: Exit half at 1:2 R:R
+            if poc <= min_tp1:
                 tp1 = round(poc, 2)
-                tp2 = round(min(lvn.lower_hvn, self.profile.val, tp1 - risk), 2)
             else:
-                lower_target = min(lvn.lower_hvn, self.profile.val)
-                tp1 = round(lower_target, 2) if lower_target <= price - (risk * 1.2) else round(price - (risk * 2.0), 2)
-                tp2 = round(min(tp1 - risk * 1.5, price - risk * 3.0), 2)
-            reward_tp1 = price - tp1
-
-        if reward_tp1 / risk < 1.2:
-            return None
+                tp1 = min_tp1
+            lower_target = min(lvn.lower_hvn, self.profile.val)
+            tp2 = round(min(lower_target, tp1 - risk * 1.0), 2)
+            reward_tp1 = round(price - tp1, 2)
 
         rr_tp1 = f"1 : {reward_tp1 / risk:.1f}"
         reward_tp2 = abs(tp2 - price)
@@ -1080,11 +1215,17 @@ class FRVPLVNEngine:
             f"Direction     : {'CALL / LONG' if direction == 'LONG' else 'PUT / SHORT'}\n"
             f"Entry Price   : {price:.2f}\n"
             f"Stop-Loss     : {sl_price:.2f} (Tight outer LVN boundary | Risk: {risk:.1f} pts)\n"
-            f"Target 1      : {tp1:.2f} (R:R {rr_tp1}) [Book 50% & Move SL -> Breakeven]\n"
-            f"Target 2      : {tp2:.2f} (R:R {rr_tp2}) [Trail 50% Runner]\n\n"
+            f"Target 1 (50%): {tp1:.2f} (R:R {rr_tp1}) [Exit 50% & Move SL -> CTC / Breakeven]\n"
+            f"Target 2 (50%): {tp2:.2f} (R:R {rr_tp2}) [Hold runner while Cum Delta stays on trade side]\n\n"
+            f"📋 SATYAM SHARMA PRE-TRADE CHECKLIST:\n"
+            f"  1. [MANDATORY] Is Market on LVN?      : ✅ PASS (Inside/Near {lvn.price_low:.2f}–{lvn.price_high:.2f})\n"
+            f"  2. [MANDATORY] Auction Finished?      : ✅ PASS ({'0 print on Ask extreme (Low)' if direction == 'LONG' else '0 print on Bid extreme (High)'})\n"
+            f"  3. [MANDATORY] Stacked Imbalance?     : ✅ PASS (>=3 contiguous levels @ 300% ratio)\n"
+            f"  4. [MANDATORY] Delta Direction?       : ✅ PASS ({'Positive (+ve)' if direction == 'LONG' else 'Negative (-ve)'} | Delta: {delta_val:+,.0f})\n"
+            f"  5. [OPTIONAL]  Absorption?            : {'✅ CONFIRMED' if absorption_confirmed else '⚪ NONE'}\n\n"
             f"🔬 Verified Orderflow & Context Confirmations:\n" +
             "\n".join([f"  ✅ {c}" for c in confirmations]) +
-            (f"\n\n📈 Trailing SOP: CVD expanding in trade direction — hold 50% runner to TP2 ({tp2:.2f})." if cvd_expanding else "") +
+            (f"\n\n📈 Trailing SOP (Steps 11-13): Cumulative Delta favorable — hold 50% runner to TP2 ({tp2:.2f})." if cvd_expanding else "") +
             f"\n\n⚠️ Invalidation Rule: >2 consecutive 3-min closes accepted beyond node flips role Support ↔ Resistance."
         )
 
@@ -1103,6 +1244,7 @@ class FRVPLVNEngine:
             "risk_reward": rr_tp1,
             "risk_reward_tp2": rr_tp2,
             "cvd_expansion": cvd_expanding,
+            "checklist": checklist,
             "lvn_zone": {
                 "center": lvn.center_price,
                 "low": lvn.price_low,

@@ -30,6 +30,56 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger("FRVPLVNEngine")
 
+# ─── TradingView-Aligned Point Scale & Row Size Specs (Indicator by soumen999) ───
+INDEX_POINT_SCALES: Dict[str, Dict[str, float]] = {
+    "NIFTY": {
+        "point_scale": 1.0,
+        "row_size": 2.0,
+        "profile_bin": 12.5,
+        "footprint_bin": 2.5,
+        "min_imb_vol": 15.0,
+    },
+    "BANKNIFTY": {
+        "point_scale": 2.5,
+        "row_size": 5.0,
+        "profile_bin": 25.0,
+        "footprint_bin": 5.0,
+        "min_imb_vol": 25.0,
+    },
+    "SENSEX": {
+        "point_scale": 3.25,
+        "row_size": 6.5,
+        "profile_bin": 32.5,
+        "footprint_bin": 6.5,
+        "min_imb_vol": 30.0,
+    },
+    "CRUDEOIL": {
+        "point_scale": 2.0,
+        "row_size": 2.0,
+        "profile_bin": 4.0,
+        "footprint_bin": 2.0,
+        "min_imb_vol": 5.0,
+    },
+    "BTC": {
+        "point_scale": 12.0,
+        "row_size": 25.0,
+        "profile_bin": 150.0,
+        "footprint_bin": 25.0,
+        "min_imb_vol": 0.5,
+    },
+}
+
+def get_index_specs(symbol: str) -> Dict[str, float]:
+    """
+    Returns TradingView point scale, row size, profile bin, and footprint bin defaults.
+    Aligns with 'Daily LVN Drawing for Indian markets 9:15am IST to 9:15am IST'.
+    """
+    sym_upper = symbol.upper()
+    for k, v in INDEX_POINT_SCALES.items():
+        if k in sym_upper:
+            return v
+    return INDEX_POINT_SCALES["NIFTY"]
+
 
 @dataclass
 class LVNZone:
@@ -106,10 +156,15 @@ class FixedRangeVolumeProfile:
         bin_size: float = 2.5,
         symbol: str = "NIFTY",
         anchor_start: Optional[datetime] = None,
-        anchor_end: Optional[datetime] = None
+        anchor_end: Optional[datetime] = None,
+        max_lvns: int = 3,
+        va_pct: float = 0.70
     ) -> VolumeProfileResult:
         """
         Calculates FRVP from candle array: [[timestamp, open, high, low, close, volume], ...].
+        Aligns with TradingView 'Daily LVN Drawing for Indian markets' (soumen999):
+          - max_lvns = 3 (identifies and plots top 3 most prominent structural LVNs)
+          - va_pct = 0.70 (70% Value Area Volume)
         """
         if not candles:
             raise ValueError("No candles provided for Volume Profile calculation.")
@@ -163,7 +218,7 @@ class FixedRangeVolumeProfile:
         poc_vol = price_bins[poc]
 
         # 2. Value Area Calculation (70% total volume around POC)
-        target_va_vol = 0.70 * total_vol
+        target_va_vol = va_pct * total_vol
         va_vol = poc_vol
         poc_idx = sorted_prices.index(poc)
         up_idx = poc_idx + 1
@@ -185,9 +240,9 @@ class FixedRangeVolumeProfile:
         val = sorted_prices[max(0, down_idx + 1)]
         vah = sorted_prices[min(len(sorted_prices) - 1, up_idx - 1)]
 
-        # 3. Detect HVNs and LVNs
+        # 3. Detect HVNs and LVNs (Prioritizing top max_lvns)
         hvns, lvns = FixedRangeVolumeProfile._detect_nodes(
-            sorted_prices, price_bins, poc, poc_vol, bin_size
+            sorted_prices, price_bins, poc, poc_vol, bin_size, max_lvns=max_lvns
         )
 
         # 4. Classify Profile Shape (B, P, b, D)
@@ -220,11 +275,13 @@ class FixedRangeVolumeProfile:
         price_bins: Dict[float, float],
         poc: float,
         poc_vol: float,
-        bin_size: float
+        bin_size: float,
+        max_lvns: int = 3
     ) -> Tuple[List[float], List[LVNZone]]:
         """
         Identifies High Volume Nodes (HVNs - local volume peaks) and
         Low Volume Nodes (LVNs - troughs/indentations between peaks).
+        Prioritizes the top `max_lvns` most prominent LVNs per TradingView standard.
         """
         n = len(sorted_prices)
         if n < 5:
@@ -255,7 +312,7 @@ class FixedRangeVolumeProfile:
         hvns = [sorted_prices[i] for i in hvn_indices]
 
         # Find LVNs (troughs between successive HVNs)
-        lvns: List[LVNZone] = []
+        valley_lvns: List[LVNZone] = []
         for k in range(len(hvn_indices) - 1):
             idx1 = hvn_indices[k]
             idx2 = hvn_indices[k + 1]
@@ -276,7 +333,7 @@ class FixedRangeVolumeProfile:
                 zone_high = round(center_p + (bin_size * 1.0), 2)
                 role = "SUPPORT" if center_p < poc else "RESISTANCE"
 
-                lvns.append(LVNZone(
+                valley_lvns.append(LVNZone(
                     center_price=center_p,
                     price_low=zone_low,
                     price_high=zone_high,
@@ -286,6 +343,13 @@ class FixedRangeVolumeProfile:
                     lower_hvn=sorted_prices[idx1],
                     role=role
                 ))
+
+        # Prioritize top prominent LVNs by lowest relative depth (TradingView Max LVNs filter)
+        if max_lvns and len(valley_lvns) > max_lvns:
+            valley_lvns.sort(key=lambda z: z.relative_depth)
+            valley_lvns = sorted(valley_lvns[:max_lvns], key=lambda z: z.center_price)
+
+        lvns: List[LVNZone] = list(valley_lvns)
 
         # Symmetrical Edge LVNs (low-volume rejection shelves just beyond HVN / VAH / VAL)
         # 1. Lower edge shelf (below first HVN -> SUPPORT shelf)

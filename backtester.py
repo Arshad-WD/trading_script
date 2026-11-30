@@ -356,6 +356,7 @@ def run_frvp_historical_backtest(
     days: int = 28,
     verbose: bool = True,
     crude_start_hhmm: int = 1330,
+    nifty_anchor_time: str = "09:21",
 ):
     """
     Executes a multi-session institutional backtest of the Fixed Range Volume Profile (FRVP)
@@ -363,6 +364,10 @@ def run_frvp_historical_backtest(
       - NIFTY Futures (NFO 3-min candles, Bin 12.5 pts)
       - CRUDEOIL Futures (MCX 3-min candles, Bin 4.0 pts)
       - BTCUSDT (Binance 15-min candles + Exact Taker Delta, 03:30->03:30 IST anchor, Bin $150)
+
+    Anchor Modes for NIFTY:
+      - '09:21' (Satyam Sharma Playbook Standard: Prev Session -> 09:21 AM opening discovery)
+      - '09:15' (TradingView soumen999 Standard: Prev 09:15 AM -> Current 09:15 AM pre-market drawing)
     """
     import json
     import config
@@ -426,8 +431,8 @@ def run_frvp_historical_backtest(
                 exchange = "NFO"
                 bin_size = 12.5
                 lot_size = 25
-                cutoff_time_str = "09:21"
-                trade_start_hhmm = 925
+                cutoff_time_str = nifty_anchor_time
+                trade_start_hhmm = 918 if nifty_anchor_time == "09:15" else 925
                 eod_cutoff_hhmm = 1505
             else:  # CRUDEOIL
                 token = cache.get("CRUDEOIL_FUT", {}).get("token", "576264")

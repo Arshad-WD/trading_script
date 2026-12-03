@@ -616,6 +616,9 @@ def run_frvp_historical_backtest(
                     hhmm = c_time.hour * 100 + c_time.minute
                     if hhmm < trade_start_hhmm or hhmm > eod_cutoff_hhmm:
                         continue
+                    # NSE Institutional Lunch Chop Guard (11:45 - 13:15 IST)
+                    if sym == "NIFTY" and 1145 <= hhmm <= 1315:
+                        continue
 
                 prior_10 = session_candles[max(0, c_idx - 10): c_idx]
                 avg_vol = (sum(k["volume"] for k in prior_10) / len(prior_10)) if prior_10 else c_vol

@@ -78,11 +78,13 @@ class WebSocketFeed:
         """Connects WebSocket and begins receiving ticks in a background thread."""
         import config
         self._token_map = {
-            config.ANGEL_TOKENS["NIFTY_SPOT"]["token"]:    "NIFTY_SPOT",
+            config.ANGEL_TOKENS["NIFTY_SPOT"]["token"]:     "NIFTY_SPOT",
             config.ANGEL_TOKENS["BANKNIFTY_SPOT"]["token"]: "BANKNIFTY_SPOT",
             config.ANGEL_TOKENS["NIFTY_FUT"]["token"]:      "NIFTY_FUT",
             config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"]:   "CRUDEOIL_FUT",
         }
+        if "BANKNIFTY_FUT" in config.ANGEL_TOKENS:
+            self._token_map[config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"]] = "BANKNIFTY_FUT"
         self._running = True
         self._last_tick_time = datetime.now()
         self._thread = threading.Thread(target=self._connect_loop, daemon=True, name="WebSocketFeed")
@@ -215,7 +217,10 @@ class WebSocketFeed:
             {
                 "exchangeType": 2,   # 2 = NFO
                 "tokens": [
-                    config.ANGEL_TOKENS["NIFTY_FUT"]["token"],
+                    t for t in [
+                        config.ANGEL_TOKENS["NIFTY_FUT"]["token"],
+                        config.ANGEL_TOKENS.get("BANKNIFTY_FUT", {}).get("token"),
+                    ] if t
                 ]
             },
             {
@@ -277,6 +282,8 @@ class WebSocketFeed:
                 self._fire("on_bn_tick", tick)
             elif instrument == "NIFTY_FUT":
                 self._fire("on_futures_tick", tick)
+            elif instrument == "BANKNIFTY_FUT":
+                self._fire("on_bn_futures_tick", tick)
             elif instrument == "CRUDEOIL_FUT":
                 self._fire("on_crude_tick", tick)
 
@@ -315,11 +322,15 @@ def build_callbacks(
     frvp_engine_crude=None,
     mtf_filter_crude=None,
     news_caution_fn=None,
+    frvp_engine_bn=None,
+    mtf_filter_bn=None,
+    iceberg_detector_bn=None,
+    tick_recorder=None,
 ) -> dict:
     """
     Returns a callbacks dict wired to all engine components.
     Fixes Gap 1 & Live Orderflow Pipeline:
-      - Routes real NIFTY_FUT incremental volume + L2 DOM + Quote-Rule side to FRVP & Iceberg
+      - Routes real NIFTY_FUT, BANKNIFTY_FUT & CRUDEOIL_FUT incremental volume + L2 DOM + Quote-Rule side to FRVP & Iceberg
       - Runs Level-2 DOM wall/spoof & Tape Speed analysis on every Futures & Crude tick
       - Unifies FRVP + Confluence alerts without Spot/Futures duplicate spam
     """
@@ -328,13 +339,18 @@ def build_callbacks(
     from live_trade_tracker import LiveTradeTracker
 
     dom_nifty = DOMOrderBookAnalyzer(symbol="NIFTY_FUT", min_wall_qty=500)
+    dom_bn    = DOMOrderBookAnalyzer(symbol="BANKNIFTY_FUT", min_wall_qty=300)
     dom_crude = DOMOrderBookAnalyzer(symbol="CRUDEOIL_FUT", min_wall_qty=100)
     trade_tracker = LiveTradeTracker()
 
     state_ref.setdefault("prev_fut_vol",   0)
     state_ref.setdefault("prev_fut_oi",    0)
     state_ref.setdefault("prev_fut_price", 0.0)
+    state_ref.setdefault("prev_bn_vol",    0)
+    state_ref.setdefault("prev_bn_oi",     0)
+    state_ref.setdefault("prev_bn_price",  0.0)
     state_ref.setdefault("last_whale",     None)
+    state_ref.setdefault("last_bn_whale",  None)
     state_ref.setdefault("last_crude_whale", None)
     state_ref.setdefault("last_ll_state",  {})
     state_ref.setdefault("nifty_ltp",      0.0)
@@ -427,6 +443,9 @@ def build_callbacks(
             total_sell_qty=tick.get("total_sell_qty", 0),
         )
         side = dom_state["side"]
+
+        if tick_recorder and inc_vol > 0:
+            tick_recorder.record("NIFTY_FUT", now, fut_ltp, inc_vol, side, oi=fut_oi, dom_imbalance=dom_state.get("dom_imbalance_ratio", 1.0))
 
         # Track active NIFTY trade (Satyam Sharma Steps 12-13: TP1->CTC & CVD runner exit)
         trade_tracker.on_tick(
@@ -557,6 +576,9 @@ def build_callbacks(
         )
         side = dom_state["side"]
 
+        if tick_recorder and inc_vol > 0:
+            tick_recorder.record("CRUDEOIL_FUT", now, ltp, inc_vol, side, oi=oi, dom_imbalance=dom_state.get("dom_imbalance_ratio", 1.0))
+
         # Track active CRUDEOIL trade (Satyam Sharma Steps 12-13: TP1->CTC & CVD runner exit)
         trade_tracker.on_tick(
             symbol="CRUDEOIL",
@@ -612,6 +634,58 @@ def build_callbacks(
                 flush=True
             )
 
+    def on_bn_futures_tick(tick: dict):
+        """BankNifty Futures tick: Real Volume, L2 DOM, Footprint, Iceberg & FRVP."""
+        bn_ltp = tick["ltp"]
+        bn_vol = tick["volume"]
+        bn_oi  = tick["oi"]
+        if bn_ltp <= 0:
+            return
+
+        now      = tick["timestamp"]
+        prev_vol = state_ref.get("prev_bn_vol", 0)
+        inc_vol  = (bn_vol - prev_vol) if (prev_vol > 0 and bn_vol >= prev_vol) else 0
+        state_ref["prev_bn_vol"] = bn_vol
+        state_ref["bn_ltp"] = bn_ltp
+
+        if inc_vol > 0 or not state_ref.get("bn_vwap_state"):
+            state_ref["bn_vwap_state"] = vwap_tracker_bn.update(now, bn_ltp, inc_vol if inc_vol > 0 else 1)
+
+        dom_state = dom_bn.analyze(
+            timestamp=now, ltp=bn_ltp, inc_vol=inc_vol,
+            best_5_buy=tick.get("best_5_buy"), best_5_sell=tick.get("best_5_sell"),
+            total_buy_qty=tick.get("total_buy_qty", 0), total_sell_qty=tick.get("total_sell_qty", 0),
+        )
+        side = dom_state["side"]
+
+        if tick_recorder and inc_vol > 0:
+            tick_recorder.record("BANKNIFTY_FUT", now, bn_ltp, inc_vol, side, oi=bn_oi, dom_imbalance=dom_state.get("dom_imbalance_ratio", 1.0))
+
+        trade_tracker.on_tick(
+            symbol="BANKNIFTY", price=bn_ltp, timestamp=now,
+            inc_vol=inc_vol, side=side, notifier=notifier,
+        )
+
+        if inc_vol > 0 and iceberg_detector_bn:
+            resolved = iceberg_detector_bn.on_tick(
+                timestamp=now, price=bn_ltp, incremental_volume=inc_vol,
+                side=side, symbol="NSE:BANKNIFTY-I",
+            )
+            for a in resolved:
+                state_ref["last_bn_whale"] = a
+                notifier.send_alert("BANKNIFTY WHALE ABSORPTION", a["formatted_message"])
+
+        mtf_bn_state = mtf_filter_bn.get_bias() if mtf_filter_bn else None
+        if frvp_engine_bn:
+            bn_sig = frvp_engine_bn.on_tick(
+                timestamp=now, price=bn_ltp, volume=inc_vol, side=side,
+                whale_alert=state_ref.get("last_bn_whale"),
+                dom_state=dom_state, mtf_state=mtf_bn_state,
+            )
+            if bn_sig:
+                _dispatch_setup(bn_sig, "A+ INSTITUTIONAL LVN SETUP (BANKNIFTY FUT)", timestamp=now)
+                state_ref["last_bn_whale"] = None
+
     def on_connect():
         logger.info("[WS] Connected to Angel One real-time feed.")
         notifier.send_alert("SYSTEM", "✅ WebSocket connected — real-time L2 DOM + FRVP feed active.")
@@ -623,11 +697,12 @@ def build_callbacks(
         logger.warning(f"[WS] Error: {err}")
 
     return {
-        "on_nifty_tick":    on_nifty_tick,
-        "on_bn_tick":       on_bn_tick,
-        "on_futures_tick":  on_futures_tick,
-        "on_crude_tick":    on_crude_tick,
-        "on_connect":       on_connect,
-        "on_disconnect":    on_disconnect,
-        "on_error":         on_error,
+        "on_nifty_tick":      on_nifty_tick,
+        "on_bn_tick":         on_bn_tick,
+        "on_futures_tick":    on_futures_tick,
+        "on_bn_futures_tick": on_bn_futures_tick,
+        "on_crude_tick":      on_crude_tick,
+        "on_connect":         on_connect,
+        "on_disconnect":      on_disconnect,
+        "on_error":           on_error,
     }

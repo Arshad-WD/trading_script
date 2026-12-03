@@ -19,6 +19,7 @@ from market_hours import MarketHours
 from mtf_filter import MultiTimeframeFilter
 from position_sizer import PositionSizer
 from live_trade_tracker import LiveTradeTracker
+from tick_recorder import TickRecorder
 from frvp_lvn_engine import FRVPLVNEngine, fetch_and_calibrate_smartapi, fetch_and_calibrate_btc, create_default_calibrated_engine
 
 def display_economic_news() -> list:
@@ -334,19 +335,38 @@ def run_angel_live(with_btc: bool = False):
     )
     mtf_filter_crude.start_background_tracker()
 
+    mtf_filter_bn = MultiTimeframeFilter(
+        smart_api=client.smart_api, symbol="BANKNIFTY",
+        token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], exchange="NFO"
+    )
+    mtf_filter_bn.start_background_tracker()
+
+    bn_iceberg = IcebergAbsorptionDetector(
+        volume_threshold=config.ASSET_CONFIGS["BANKNIFTY"]["whale_volume"],
+        price_tolerance_points=config.ASSET_CONFIGS["BANKNIFTY"]["absorption_points"],
+        window_seconds=config.EVALUATION_WINDOW_SECONDS,
+    )
+    tick_recorder = TickRecorder()
+
     # ── STEP 4: Calibrate FRVP & LVN Engines on Real Futures Volume ────────
     print("\n[FRVP] Calibrating Fixed Range Volume Profiles (Anchor: Prev Session → 09:21 AM)...", flush=True)
     frvp_engine_nifty = fetch_and_calibrate_smartapi(
         smart_api=client.smart_api, symbol="NIFTY", exchange="NFO",
         token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5
     )
+    frvp_engine_bn = fetch_and_calibrate_smartapi(
+        smart_api=client.smart_api, symbol="BANKNIFTY", exchange="NFO",
+        token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0
+    )
     frvp_engine_crude = fetch_and_calibrate_smartapi(
         smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
         token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0
     )
     print(frvp_engine_nifty.format_calibration_report(), flush=True)
+    print(frvp_engine_bn.format_calibration_report(), flush=True)
     print(frvp_engine_crude.format_calibration_report(), flush=True)
     notifier.send_alert("VOLUME PROFILE BENCHMARK (NIFTY)", frvp_engine_nifty.format_calibration_report())
+    notifier.send_alert("VOLUME PROFILE BENCHMARK (BANKNIFTY)", frvp_engine_bn.format_calibration_report())
     notifier.send_alert("VOLUME PROFILE BENCHMARK (CRUDE)", frvp_engine_crude.format_calibration_report())
 
     # Background auto-recalibration at 09:21:05 IST (NSE) & 09:15:05 IST (MCX)
@@ -369,8 +389,17 @@ def run_angel_live(with_btc: bool = False):
                     frvp_engine_nifty.profile = fresh.profile
                     frvp_engine_nifty.active_lvns = fresh.active_lvns
                     frvp_engine_nifty._flip_counts.clear()
-                    last_nifty_date = today
                     notifier.send_alert("FRVP AUTO-RECALIBRATED (NIFTY 09:21)", frvp_engine_nifty.format_calibration_report())
+                fresh_bn = fetch_and_calibrate_smartapi(
+                    smart_api=client.smart_api, symbol="BANKNIFTY", exchange="NFO",
+                    token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0
+                )
+                if fresh_bn.profile:
+                    frvp_engine_bn.profile = fresh_bn.profile
+                    frvp_engine_bn.active_lvns = fresh_bn.active_lvns
+                    frvp_engine_bn._flip_counts.clear()
+                    notifier.send_alert("FRVP AUTO-RECALIBRATED (BANKNIFTY 09:21)", frvp_engine_bn.format_calibration_report())
+                last_nifty_date = today
             if hhmm >= 915 and last_crude_date != today:
                 fresh_c = fetch_and_calibrate_smartapi(
                     smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
@@ -415,6 +444,10 @@ def run_angel_live(with_btc: bool = False):
         frvp_engine_crude=frvp_engine_crude,
         mtf_filter_crude=mtf_filter_crude,
         news_caution_fn=_is_news_caution,
+        frvp_engine_bn=frvp_engine_bn,
+        mtf_filter_bn=mtf_filter_bn,
+        iceberg_detector_bn=bn_iceberg,
+        tick_recorder=tick_recorder,
     )
     feed = WebSocketFeed(angel_client=client, callbacks=callbacks)
 
@@ -440,6 +473,7 @@ def run_angel_live(with_btc: bool = False):
         feed.stop()
         if btc_feed:
             btc_feed.stop()
+        tick_recorder.flush()
         print("[INFO] WebSocket feed stopped. Goodbye.", flush=True)
 
 

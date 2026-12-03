@@ -1231,6 +1231,9 @@ class FRVPLVNEngine:
         else:
             if time(15, 5) <= ts_time <= time(15, 30):
                 return None
+            # NSE Institutional Lunch Chop Guard (11:45 - 13:15 IST)
+            if time(11, 45) <= ts_time <= time(13, 15):
+                return None
 
         score = max(0, min(100, score))
         min_req_score = 65 if (is_d_shape and not va_sweep_confirmed) else 50

@@ -30,7 +30,8 @@ class ConfluenceEngine:
                        is_simulated: bool = False,
                        lvn_state: dict | None = None,
                        dom_state: dict | None = None,
-                       news_caution: bool = False) -> dict | None:
+                       news_caution: bool = False,
+                       require_lvn: bool = False) -> dict | None:
         if timestamp is None:
             timestamp = datetime.now()
 
@@ -39,6 +40,11 @@ class ConfluenceEngine:
         exchange = "BINANCE" if "BTC" in sym_up else ("MCX" if "CRUDE" in sym_up else "NSE")
         if not is_simulated and not MarketHours.is_market_open(timestamp, exchange=exchange):
             return None
+
+        # ── Strict Satyam Sharma Gate: No LVN + Orderflow = No Trade ──────────
+        if require_lvn:
+            if not lvn_state or not lvn_state.get("is_at_lvn") or not lvn_state.get("orderflow_confirmed"):
+                return None
 
         # ── Cooldown Check ────────────────────────────────────────────────────
         last_time = cls._last_signal_time.get(symbol)

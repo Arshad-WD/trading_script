@@ -1267,6 +1267,11 @@ class FRVPLVNEngine:
         reward_tp2 = abs(tp2 - price)
         rr_tp2 = f"1 : {reward_tp2 / risk:.1f}"
 
+        from position_sizer import PositionSizer
+        sizing = PositionSizer().calculate(symbol=self.symbol, entry=price, sl=sl_price)
+        curr_sym = sizing.get("currency", "₹")
+        qty_label = f"{sizing['lots']} BTC" if "BTC" in self.symbol.upper() else f"{sizing['lots']} Lots ({sizing['lots'] * sizing['lot_size']} Qty)"
+
         grade = f"A+ INSTITUTIONAL {rejection_side.replace('_', ' ')} SETUP"
         icon = "🎯"
 
@@ -1280,7 +1285,8 @@ class FRVPLVNEngine:
             f"Entry Price   : {price:.2f}\n"
             f"Stop-Loss     : {sl_price:.2f} (Tight outer LVN boundary | Risk: {risk:.1f} pts)\n"
             f"Target 1 (50%): {tp1:.2f} (R:R {rr_tp1}) [Exit 50% & Move SL -> CTC / Breakeven]\n"
-            f"Target 2 (50%): {tp2:.2f} (R:R {rr_tp2}) [Hold runner while Cum Delta stays on trade side]\n\n"
+            f"Target 2 (50%): {tp2:.2f} (R:R {rr_tp2}) [Hold runner while Cum Delta stays on trade side]\n"
+            f"Position Size : {qty_label} | Risk: {curr_sym}{sizing['total_risk']:,} ({sizing['capital_pct']}%)\n\n"
             f"📋 SATYAM SHARMA PRE-TRADE CHECKLIST:\n"
             f"  1. [MANDATORY] Is Market on LVN?      : ✅ PASS (Inside/Near {lvn.price_low:.2f}–{lvn.price_high:.2f})\n"
             f"  2. [MANDATORY] Auction Finished?      : ✅ PASS ({'0 print on Ask extreme (Low)' if direction == 'LONG' else '0 print on Bid extreme (High)'})\n"
@@ -1309,6 +1315,7 @@ class FRVPLVNEngine:
             "risk_reward_tp2": rr_tp2,
             "cvd_expansion": cvd_expanding,
             "checklist": checklist,
+            "position_sizing": sizing,
             "lvn_zone": {
                 "center": lvn.center_price,
                 "low": lvn.price_low,

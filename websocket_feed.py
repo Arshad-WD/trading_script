@@ -136,8 +136,8 @@ class WebSocketFeed:
             if not self._running:
                 break
 
-            # Only enforce watchdog during active market hours
-            if not MarketHours.is_market_open():
+            # Enforce watchdog during either NSE (09:15-15:30) or MCX (09:00-23:30) active hours
+            if not (MarketHours.is_market_open(exchange="NSE") or MarketHours.is_market_open(exchange="MCX")):
                 continue
 
             if self._last_tick_time:
@@ -325,9 +325,11 @@ def build_callbacks(
     """
     from confluence_engine import ConfluenceEngine
     from dom_analyzer import DOMOrderBookAnalyzer
+    from live_trade_tracker import LiveTradeTracker
 
     dom_nifty = DOMOrderBookAnalyzer(symbol="NIFTY_FUT", min_wall_qty=500)
     dom_crude = DOMOrderBookAnalyzer(symbol="CRUDEOIL_FUT", min_wall_qty=100)
+    trade_tracker = LiveTradeTracker()
 
     state_ref.setdefault("prev_fut_vol",   0)
     state_ref.setdefault("prev_fut_oi",    0)
@@ -343,8 +345,9 @@ def build_callbacks(
     state_ref.setdefault("prev_crude_vol", 0)
     state_ref.setdefault("crude_tick_count", 0)
 
-    def _dispatch_setup(setup: dict, title: str):
+    def _dispatch_setup(setup: dict, title: str, timestamp: Optional[datetime] = None):
         notifier.send_alert(title, setup["formatted_message"])
+        trade_tracker.register_signal(setup, timestamp=timestamp)
         logger_obj.log_trade(
             symbol=setup["symbol"],
             direction=setup["direction"],
@@ -425,6 +428,16 @@ def build_callbacks(
         )
         side = dom_state["side"]
 
+        # Track active NIFTY trade (Satyam Sharma Steps 12-13: TP1->CTC & CVD runner exit)
+        trade_tracker.on_tick(
+            symbol="NIFTY",
+            price=fut_ltp,
+            timestamp=now,
+            inc_vol=inc_vol,
+            side=side,
+            notifier=notifier,
+        )
+
         # OI build-up classification
         if fut_oi != prev_oi and prev_oi > 0 and prev_price > 0:
             oi_analysis = oi_analyzer_cls.classify_oi_buildup(
@@ -470,7 +483,7 @@ def build_callbacks(
                 levels=levels_ref,
             )
             if lvn_signal:
-                _dispatch_setup(lvn_signal, "A+ INSTITUTIONAL LVN SETUP (NIFTY FUT)")
+                _dispatch_setup(lvn_signal, "A+ INSTITUTIONAL LVN SETUP (NIFTY FUT)", timestamp=now)
                 state_ref["last_whale"] = None
 
             engaged = frvp_engine_nifty.engaged_lvn
@@ -486,9 +499,10 @@ def build_callbacks(
                     "stop_loss": lvn_signal.get("stop_loss") if lvn_signal else None,
                     "target_1": lvn_signal.get("target_1") if lvn_signal else None,
                     "target_2": lvn_signal.get("target_2") if lvn_signal else None,
+                    "checklist": lvn_signal.get("checklist") if lvn_signal else None,
                 }
 
-        # Unified Macro Confluence Evaluation (when not already dispatched by FRVP on this tick)
+        # Unified Macro Confluence Evaluation (strictly gated by LVN + Orderflow when FRVP is active)
         if not lvn_signal and levels_ref and inc_vol > 0:
             news_caution = news_caution_fn(now) if news_caution_fn else False
             confluence = ConfluenceEngine.evaluate_setup(
@@ -502,9 +516,10 @@ def build_callbacks(
                 lvn_state=lvn_state,
                 dom_state=dom_state,
                 news_caution=news_caution,
+                require_lvn=bool(frvp_engine_nifty),
             )
             if confluence and confluence["score"] >= ConfluenceEngine.MIN_A_PLUS_SCORE:
-                _dispatch_setup(confluence, "A+ INSTITUTIONAL SETUP (NIFTY)")
+                _dispatch_setup(confluence, "A+ INSTITUTIONAL SETUP (NIFTY)", timestamp=now)
                 state_ref["last_whale"] = None
 
     def on_crude_tick(tick: dict):
@@ -542,6 +557,16 @@ def build_callbacks(
         )
         side = dom_state["side"]
 
+        # Track active CRUDEOIL trade (Satyam Sharma Steps 12-13: TP1->CTC & CVD runner exit)
+        trade_tracker.on_tick(
+            symbol="CRUDEOIL",
+            price=ltp,
+            timestamp=now,
+            inc_vol=inc_vol,
+            side=side,
+            notifier=notifier,
+        )
+
         # Whale / Iceberg + Sliced Order detection for Crude Oil
         call_wall = round(ltp / 50) * 50 + 50
         put_wall  = round(ltp / 50) * 50 - 50
@@ -575,7 +600,7 @@ def build_callbacks(
                 levels={"call_wall": call_wall, "put_wall": put_wall},
             )
             if crude_lvn_signal:
-                _dispatch_setup(crude_lvn_signal, "A+ INSTITUTIONAL LVN SETUP (CRUDEOIL)")
+                _dispatch_setup(crude_lvn_signal, "A+ INSTITUTIONAL LVN SETUP (CRUDEOIL)", timestamp=now)
                 state_ref["last_crude_whale"] = None
 
         step = state_ref.get("crude_tick_count", 0) + 1

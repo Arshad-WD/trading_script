@@ -963,6 +963,21 @@ def _print_frvp_summary(trades: list, symbol: str, lot_size: int):
         est_fees = sum(t["entry"] * 0.0008 for t in trades)
         print(f"  Est Exchange Fees (0.08% RT): -{cur}{est_fees:,.2f}")
         print(f"  Net After Fees (1 BTC)      : {cur}{net_pnl - est_fees:+,.2f}")
+    else:
+        # Indian Futures round-trip transaction costs + 1-tick slippage
+        # Brokerage ₹40 RT + STT/CTT (0.02%/0.01% sell) + Exchange/SEBI/Stamp/GST + Slippage
+        is_crude = ("CRUDE" in symbol.upper())
+        slippage_pts_rt = 1.0 if is_crude else 2.0
+        est_fees = 0.0
+        for t in trades:
+            notional = t["entry"] * lot_size
+            brokerage_gst = 40.0 * 1.18
+            stt_ctt = notional * (0.0001 if is_crude else 0.0002)
+            exch_sebi_stamp = notional * 0.00008
+            slippage_inr = slippage_pts_rt * lot_size
+            est_fees += brokerage_gst + stt_ctt + exch_sebi_stamp + slippage_inr
+        print(f"  Est Brokerage/Taxes/Slippage: -{cur}{est_fees:,.2f}")
+        print(f"  Net After Fees ({unit_label:11s}): {cur}{net_pnl - est_fees:+,.2f}")
     print(f"  Average Win                 : +{avg_win_pts:,.2f} pts (+{cur}{avg_win_pts*lot_size:,.0f})")
     print(f"  Average Loss (Tight SL)     : -{avg_loss_pts:,.2f} pts (-{cur}{avg_loss_pts*lot_size:,.0f})")
     print(f"  Win / Loss Ratio            : {avg_win_pts / (avg_loss_pts + 1e-5):.2f}x (Asymmetric R:R)")
@@ -982,13 +997,15 @@ if __name__ == "__main__":
     parser.add_argument("--symbol",      choices=["NIFTY", "CRUDEOIL", "BTC", "ALL"], default="ALL", help="Asset symbol (default: ALL)")
     parser.add_argument("--days",        type=int, default=28, help="Historical days to backtest (default: 28)")
     parser.add_argument("--crude-start", type=int, default=1330, help="Crude entry start HHMM IST (default: 1330 London/US session)")
+    parser.add_argument("--nifty-anchor", choices=["09:21", "09:15"], default="09:21", help="NIFTY FRVP anchor cutoff (default: 09:21)")
     parser.add_argument("--last",        type=int, default=None, help="(csv mode) Only backtest last N signals")
     parser.add_argument("--show-trades", action="store_true",    help="Print per-trade details")
     args = parser.parse_args()
 
     if args.strategy == "frvp":
         run_frvp_historical_backtest(
-            symbol=args.symbol, days=args.days, verbose=True, crude_start_hhmm=args.crude_start
+            symbol=args.symbol, days=args.days, verbose=True,
+            crude_start_hhmm=args.crude_start, nifty_anchor_time=args.nifty_anchor
         )
     else:
         run_backtest(limit=args.last, verbose=args.show_trades)

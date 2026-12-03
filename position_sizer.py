@@ -21,13 +21,16 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Lot sizes per instrument (NSE / MCX)
+# Lot sizes per instrument (NSE / BSE / MCX / Crypto)
 LOT_SIZES = {
     "NIFTY":     25,
     "BANKNIFTY": 15,
     "FINNIFTY":  40,
+    "SENSEX":    10,
     "CRUDEOIL":  100,  # MCX Crude Oil 100 Barrels
     "CRUDEOILM": 10,   # MCX Crude Oil Mini 10 Barrels
+    "BTC":       1,    # 1 BTC base unit (fractional qty supported)
+    "BTCUSDT":   1,
 }
 
 # Default account size if not set in .env
@@ -62,11 +65,40 @@ class PositionSizer:
             margin_estimate, formatted_message
         """
         symbol_upper = symbol.upper().replace(" ", "")
-        lot_size     = LOT_SIZES.get(symbol_upper, LOT_SIZES["NIFTY"])
+        is_btc = "BTC" in symbol_upper
+        if is_btc:
+            lot_size = 1
+        else:
+            lot_size = LOT_SIZES.get(symbol_upper, LOT_SIZES["NIFTY"])
 
         risk_per_point = abs(entry - sl)
         if risk_per_point <= 0:
             return self._empty_result(symbol, "Entry == SL — cannot size position.")
+
+        if is_btc:
+            # Crypto USDT sizing: default $5,000 USDT equity if BTC_CAPITAL_USDT not set
+            btc_cap = float(os.getenv("BTC_CAPITAL_USDT", 5000.0))
+            max_risk_usd = btc_cap * (self.risk_pct / 100.0)
+            btc_qty = round(max_risk_usd / risk_per_point, 3)
+            btc_qty = max(0.001, btc_qty)
+            total_risk = round(btc_qty * risk_per_point, 2)
+            capital_pct = round((total_risk / btc_cap) * 100, 2)
+            margin_estimate = round(btc_qty * entry * 0.10, 2)  # 10x leverage ref
+            return {
+                "symbol": symbol,
+                "lots": btc_qty,
+                "lot_size": 1,
+                "risk_per_lot": round(risk_per_point, 2),
+                "total_risk": total_risk,
+                "capital_pct": capital_pct,
+                "margin_estimate": margin_estimate,
+                "currency": "$",
+                "status": "✅ OK" if capital_pct <= self.risk_pct * 1.1 else "⚠️ Slightly over risk limit",
+                "formatted_message": (
+                    f"📐 POSITION SIZING — {symbol}\n"
+                    f"Qty: {btc_qty} BTC | Max Risk: ${total_risk:,.2f} ({capital_pct}%)"
+                ),
+            }
 
         risk_per_lot   = risk_per_point * lot_size
         max_risk_rupees = self.capital * (self.risk_pct / 100.0)

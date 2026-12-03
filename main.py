@@ -18,6 +18,7 @@ from websocket_feed import WebSocketFeed, build_callbacks
 from market_hours import MarketHours
 from mtf_filter import MultiTimeframeFilter
 from position_sizer import PositionSizer
+from live_trade_tracker import LiveTradeTracker
 from frvp_lvn_engine import FRVPLVNEngine, fetch_and_calibrate_smartapi, fetch_and_calibrate_btc, create_default_calibrated_engine
 
 def display_economic_news() -> list:
@@ -348,6 +349,42 @@ def run_angel_live(with_btc: bool = False):
     notifier.send_alert("VOLUME PROFILE BENCHMARK (NIFTY)", frvp_engine_nifty.format_calibration_report())
     notifier.send_alert("VOLUME PROFILE BENCHMARK (CRUDE)", frvp_engine_crude.format_calibration_report())
 
+    # Background auto-recalibration at 09:21:05 IST (NSE) & 09:15:05 IST (MCX)
+    def _frvp_recal_loop():
+        last_nifty_date = None
+        last_crude_date = None
+        while True:
+            time.sleep(20)
+            now_ist = MarketHours.now_ist()
+            if not MarketHours.is_market_open(now_ist, exchange="MCX"):
+                continue
+            today = now_ist.date()
+            hhmm = now_ist.hour * 100 + now_ist.minute
+            if hhmm >= 921 and last_nifty_date != today and MarketHours.is_market_open(now_ist, exchange="NSE"):
+                fresh = fetch_and_calibrate_smartapi(
+                    smart_api=client.smart_api, symbol="NIFTY", exchange="NFO",
+                    token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5
+                )
+                if fresh.profile:
+                    frvp_engine_nifty.profile = fresh.profile
+                    frvp_engine_nifty.active_lvns = fresh.active_lvns
+                    frvp_engine_nifty._flip_counts.clear()
+                    last_nifty_date = today
+                    notifier.send_alert("FRVP AUTO-RECALIBRATED (NIFTY 09:21)", frvp_engine_nifty.format_calibration_report())
+            if hhmm >= 915 and last_crude_date != today:
+                fresh_c = fetch_and_calibrate_smartapi(
+                    smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
+                    token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0
+                )
+                if fresh_c.profile:
+                    frvp_engine_crude.profile = fresh_c.profile
+                    frvp_engine_crude.active_lvns = fresh_c.active_lvns
+                    frvp_engine_crude._flip_counts.clear()
+                    last_crude_date = today
+                    notifier.send_alert("FRVP AUTO-RECALIBRATED (CRUDE 09:15)", frvp_engine_crude.format_calibration_report())
+
+    threading.Thread(target=_frvp_recal_loop, daemon=True, name="FRVPRecalSync").start()
+
     # ── STEP 5: Market Hours Check (NSE & MCX) ─────────────────────────────
     nse_phase = MarketHours.session_phase(exchange="NSE")
     mcx_phase = MarketHours.session_phase(exchange="MCX")
@@ -422,7 +459,27 @@ def start_btc_stream_worker(notifier, sig_logger):
     print(btc_frvp.format_calibration_report(), flush=True)
     notifier.send_alert("VOLUME PROFILE BENCHMARK (BTCUSDT)", btc_frvp.format_calibration_report())
 
-    btc_state = {"count": 0, "last_whale": None}
+    btc_state = {"count": 0, "last_whale": None, "last_recal_day": None}
+    btc_tracker = LiveTradeTracker()
+
+    def _btc_recal_loop():
+        import threading as _th
+        while True:
+            time.sleep(30)
+            now_ist = MarketHours.now_ist()
+            crypto_day = (now_ist - timedelta(hours=3, minutes=30)).date()
+            hhmm = now_ist.hour * 100 + now_ist.minute
+            if hhmm >= 330 and btc_state["last_recal_day"] != crypto_day:
+                fresh_b = fetch_and_calibrate_btc(symbol="BTCUSDT", bin_size=150.0, footprint_bin_size=25.0)
+                if fresh_b.profile:
+                    btc_frvp.profile = fresh_b.profile
+                    btc_frvp.active_lvns = fresh_b.active_lvns
+                    btc_frvp._flip_counts.clear()
+                    btc_state["last_recal_day"] = crypto_day
+                    notifier.send_alert("FRVP AUTO-RECALIBRATED (BTC 03:30)", btc_frvp.format_calibration_report())
+
+    import threading
+    threading.Thread(target=_btc_recal_loop, daemon=True, name="BTCRecalSync").start()
 
     def on_btc_trade(tick: dict):
         ltp = tick["ltp"]
@@ -438,6 +495,11 @@ def start_btc_stream_worker(notifier, sig_logger):
         )
         side = tick.get("side") or dom_state["side"]
 
+        btc_tracker.on_tick(
+            symbol="BTCUSDT", price=ltp, timestamp=now,
+            inc_vol=vol, side=side, notifier=notifier,
+        )
+
         resolved = btc_iceberg.on_tick(
             timestamp=now, price=ltp, incremental_volume=vol,
             side=side, symbol="BINANCE:BTCUSDT",
@@ -452,6 +514,7 @@ def start_btc_stream_worker(notifier, sig_logger):
         )
         if sig:
             notifier.send_alert("A+ INSTITUTIONAL LVN SETUP (BTCUSDT)", sig["formatted_message"])
+            btc_tracker.register_signal(sig, timestamp=now)
             sig_logger.log_trade(
                 symbol=sig["symbol"], direction=sig["direction"],
                 setup_type=sig["grade"], score=sig["score"],

@@ -5,6 +5,12 @@
     "expiry": "2026-12-29",
     "exchange": "NFO"
   },
+  "BANKNIFTY_FUT": {
+    "token": "58872",
+    "symbol": "BANKNIFTY29DEC26FUT",
+    "expiry": "2026-12-29",
+    "exchange": "NFO"
+  },
   "CRUDEOIL_FUT": {
     "token": "576264",
     "symbol": "CRUDEOIL18DEC26FUT",

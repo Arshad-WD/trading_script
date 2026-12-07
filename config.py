@@ -30,7 +30,7 @@ ANGEL_TOKENS = {
     "BANKNIFTY_SPOT": {"exchange": "NSE", "token": "99926009", "symbol": "Nifty Bank"},
     # Near-month Futures with real Volume and Open Interest
     "NIFTY_FUT": {"exchange": "NFO", "token": "61471", "symbol": "NIFTY23NOV26FUT"},
-    "BANKNIFTY_FUT": {"exchange": "NFO", "token": "58876", "symbol": "BANKNIFTY29DEC26FUT"},
+    "BANKNIFTY_FUT": {"exchange": "NFO", "token": "58872", "symbol": "BANKNIFTY29DEC26FUT"},
     # MCX Commodity Futures (active 09:00 AM - 11:30 PM IST)
     "CRUDEOIL_FUT": {"exchange": "MCX", "token": "576264", "symbol": "CRUDEOIL18DEC26FUT"},
 }

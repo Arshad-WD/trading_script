@@ -1395,9 +1395,24 @@ def fetch_and_calibrate_smartapi(
         "todate": now.strftime("%Y-%m-%d %H:%M")
     }
 
+    import time as _time
+    raw_candles = []
+    for attempt in range(3):
+        try:
+            if attempt > 0:
+                _time.sleep(1.2 * attempt)
+            else:
+                _time.sleep(0.4)
+            resp = smart_api.getCandleData(params) if smart_api else None
+            raw_candles = resp.get("data", []) if (resp and resp.get("status") is True) else []
+            if len(raw_candles) >= 15:
+                break
+        except Exception as e:
+            logger.warning(f"SmartAPI getCandleData error for {symbol} (attempt {attempt+1}/3): {e}")
+            if "exceeding access rate" not in str(e).lower():
+                break
+
     try:
-        resp = smart_api.getCandleData(params) if smart_api else None
-        raw_candles = resp.get("data", []) if (resp and resp.get("status") is True) else []
         if len(raw_candles) >= 15:
             # Group by trading date to anchor strictly Prev Trading Day -> Current 09:21 AM
             by_date: Dict[Any, List[Any]] = {}
@@ -1435,7 +1450,8 @@ def fetch_and_calibrate_smartapi(
     except Exception as e:
         logger.warning(f"SmartAPI getCandleData error for {symbol}: {e}")
 
-    default_price = 7800.0 if "CRUDE" in symbol.upper() else 25800.0
+    sym_up = symbol.upper()
+    default_price = 7800.0 if "CRUDE" in sym_up else (64000.0 if "BANKNIFTY" in sym_up else 25800.0)
     return create_default_calibrated_engine(symbol=symbol, current_price=default_price, bin_size=bin_size)
 
 

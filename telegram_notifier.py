@@ -12,8 +12,10 @@ class TelegramNotifier:
 
     def __init__(self, bot_token: str = None, chat_id: str = None):
         self.bot_token = bot_token or config.TELEGRAM_BOT_TOKEN
-        self.chat_id = chat_id or config.TELEGRAM_CHAT_ID
-        self.enabled = bool(self.bot_token and self.chat_id)
+        raw_ids = str(chat_id or config.TELEGRAM_CHAT_ID or "")
+        self.chat_ids = [cid.strip() for cid in raw_ids.split(",") if cid.strip()]
+        self.chat_id = self.chat_ids[0] if self.chat_ids else ""
+        self.enabled = bool(self.bot_token and self.chat_ids)
 
         if not self.enabled:
             logger.info("Telegram notifications disabled (No Bot Token / Chat ID configured). Alerts will print directly to console.")
@@ -27,29 +29,37 @@ class TelegramNotifier:
             return False
 
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        payload = {
-            "chat_id": self.chat_id,
-            "text": message
-        }
-
-        try:
-            res = requests.post(url, json=payload, timeout=5)
-            return res.status_code == 200
-        except Exception as e:
-            logger.error(f"Failed to deliver Telegram alert: {e}")
-            return False
+        ok = False
+        for cid in self.chat_ids:
+            try:
+                res = requests.post(url, json={"chat_id": cid, "text": message}, timeout=5)
+                if res.status_code == 200:
+                    ok = True
+                else:
+                    logger.warning(f"Telegram alert to {cid} failed ({res.status_code}): {res.text}")
+            except Exception as e:
+                logger.error(f"Failed to deliver Telegram alert to {cid}: {e}")
+        return ok
 
     def send_document(self, file_path: str, caption: str = "") -> bool:
         if not self.enabled:
             return False
 
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
-        try:
-            with open(file_path, "rb") as f:
-                files = {"document": f}
-                data = {"chat_id": self.chat_id, "caption": caption}
-                res = requests.post(url, data=data, files=files, timeout=30)
-                return res.status_code == 200
-        except Exception as e:
-            logger.error(f"Failed to send Telegram document: {e}")
-            return False
+        ok = False
+        for cid in self.chat_ids:
+            try:
+                with open(file_path, "rb") as f:
+                    res = requests.post(
+                        url,
+                        data={"chat_id": cid, "caption": caption},
+                        files={"document": f},
+                        timeout=30,
+                    )
+                    if res.status_code == 200:
+                        ok = True
+                    else:
+                        logger.warning(f"Telegram document to {cid} failed ({res.status_code}): {res.text}")
+            except Exception as e:
+                logger.error(f"Failed to send Telegram document to {cid}: {e}")
+        return ok

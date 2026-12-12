@@ -100,11 +100,11 @@ class IcebergAbsorptionDetector:
         if total_vol < self.volume_threshold * 2:
             return None
 
-        avg_slice = total_vol // len(target_group)
+        avg_slice = total_vol / len(target_group)
         side = target_group[0]["side"]
         start_time = target_group[0]["time"]
         end_time = target_group[-1]["time"]
-        duration_sec = max(1, (end_time - start_time).seconds)
+        duration_sec = max(1, int((end_time - start_time).total_seconds()))
         start_price = target_group[0]["price"]
         end_price = target_group[-1]["price"]
         price_diff = end_price - start_price
@@ -114,7 +114,7 @@ class IcebergAbsorptionDetector:
         vols = [t["vol"] for t in target_group]
         variance = sum((v - avg_slice) ** 2 for v in vols) / len(vols)
         std_dev = variance ** 0.5
-        is_algo_uniform = (std_dev / avg_slice) < 0.20 and duration_sec <= 20
+        is_algo_uniform = (std_dev / max(avg_slice, 1e-6)) < 0.20 and duration_sec <= 20
 
         # Clear to prevent repeating same alert immediately
         self.recent_ticks.clear()
@@ -157,11 +157,12 @@ class IcebergAbsorptionDetector:
         call_wall = event.get("call_wall", 0.0)
         put_wall = event.get("put_wall", 0.0)
 
-        # Contextual level analysis
+        # Contextual level analysis (scaled to asset price level)
+        wall_tol = max(30.0, trigger_price * 0.0015)
         level_note = ""
-        if call_wall > 0 and abs(trigger_price - call_wall) <= 30.0:
+        if call_wall > 0 and abs(trigger_price - call_wall) <= wall_tol:
             level_note = f"\nLevel : near Call wall {call_wall:,.0f} - absorbed AT the wall - high-probability reversal zone"
-        elif put_wall > 0 and abs(trigger_price - put_wall) <= 30.0:
+        elif put_wall > 0 and abs(trigger_price - put_wall) <= wall_tol:
             level_note = f"\nLevel : near Put wall {put_wall:,.0f} - support zone defense"
 
         # Determine outcome
@@ -182,7 +183,7 @@ class IcebergAbsorptionDetector:
             verdict = "some follow-through, no clear verdict"
             bias = "NEUTRAL"
 
-        cum_delta_str = f"{event['cum_delta']/1000:.2f}K" if event["cum_delta"] != 0 else "+18.5K"
+        cum_delta_str = f"{event['cum_delta']/1000:+.2f}K" if abs(event["cum_delta"]) >= 1000 else f"{event['cum_delta']:+.1f}"
 
         msg = (
             f"🚨 🚨 WHALE ALERT 🚨 🚨\n"

@@ -128,7 +128,7 @@ class FootprintBar:
     high: float
     low: float
     close: float
-    volume: int
+    volume: float
     delta: float                # ask_volume - bid_volume
     cumulative_delta: float
     candle_poc: float
@@ -547,12 +547,14 @@ class FootprintBarAggregator:
         if bar.levels[highest_lvl]["bid"] == 0 and bar.levels[highest_lvl]["ask"] > 0:
             bar.finished_auction_high = True
 
-        # Diagonal Imbalance Detection (>= 300% ratio diagonally)
+        # Diagonal Imbalance Detection (>= 300% ratio diagonally across adjacent bins)
         imbalance_ratio = 3.0
         min_v = self.min_imb_vol
         for i in range(len(sorted_levels) - 1):
             lower_p = sorted_levels[i]
             upper_p = sorted_levels[i + 1]
+            if abs((upper_p - lower_p) - self.bin_size) > 1e-3:
+                continue
 
             bid_lower = bar.levels[lower_p]["bid"]
             ask_upper = bar.levels[upper_p]["ask"]
@@ -624,7 +626,10 @@ def synthesize_candle_footprint(
     if bin_size > 50.0:  # BTC (Profile Bin $150, Footprint Bin $25)
         fp_bin = 25.0
         min_imb = 0.5 if min_imb_vol is None else min_imb_vol
-    elif bin_size > 3.0:  # Crude / BankNifty (Profile Bin 4.0/25.0, Footprint Bin 2.0)
+    elif bin_size >= 20.0:  # BankNifty / Sensex (Profile Bin 25.0/32.5, Footprint Bin 5.0)
+        fp_bin = 5.0
+        min_imb = 25.0 if min_imb_vol is None else min_imb_vol
+    elif bin_size > 3.0:  # Crude Oil (Profile Bin 4.0, Footprint Bin 2.0)
         fp_bin = 2.0
         min_imb = 5.0 if min_imb_vol is None else min_imb_vol
     else:  # Nifty (Footprint Bin 2.5)
@@ -687,7 +692,7 @@ def synthesize_candle_footprint(
         high=h,
         low=l,
         close=c,
-        volume=int(v),
+        volume=v,
         delta=b_delta,
         cumulative_delta=b_delta,
         candle_poc=levels_keys[len(levels_keys) // 2],
@@ -725,18 +730,18 @@ class FRVPLVNEngine:
     def __init__(
         self,
         symbol: str = "NIFTY",
-        bin_size: float = 12.5,
+        bin_size: Optional[float] = None,
         footprint_bin_size: Optional[float] = None,
     ):
         self.symbol = symbol
-        self.bin_size = bin_size
+        specs = get_index_specs(symbol)
+        self.bin_size = bin_size if bin_size is not None else specs["profile_bin"]
         sym_up = symbol.upper()
         is_btc = "BTC" in sym_up
-        is_crude = "CRUDE" in sym_up
         # Micro footprint keeps fine tick granularity while FRVP uses volatility-scaled bins
-        self.footprint_bin_size = footprint_bin_size or (25.0 if is_btc else (2.0 if is_crude else 2.5))
+        self.footprint_bin_size = footprint_bin_size or specs["footprint_bin"]
         bar_dur = 900 if is_btc else 180
-        min_imb = 0.5 if is_btc else 15.0
+        min_imb = specs["min_imb_vol"]
         self.profile: Optional[VolumeProfileResult] = None
         self.active_lvns: List[LVNZone] = []
         self.footprint_aggregator = FootprintBarAggregator(
@@ -757,6 +762,7 @@ class FRVPLVNEngine:
     ) -> VolumeProfileResult:
         """
         Calibrates the FRVP using historical 3-minute candles up to 09:21 AM.
+        Includes structural LVNs and VAL/VAH extreme shelves so live role flips track identically to backtest.
         """
         self.profile = FixedRangeVolumeProfile.calculate(
             candles=candles,
@@ -768,6 +774,31 @@ class FRVPLVNEngine:
         self.active_lvns = list(self.profile.lvns)
         for lvn in self.active_lvns:
             lvn.role = "SUPPORT" if lvn.center_price < self.profile.poc else "RESISTANCE"
+
+        # Register VAL/VAH edge extreme shelves if not already covered by a structural LVN
+        if not any(abs(z.center_price - self.profile.val) <= self.bin_size * 1.5 for z in self.active_lvns):
+            self.active_lvns.append(LVNZone(
+                center_price=self.profile.val,
+                price_low=round(self.profile.val - self.bin_size, 2),
+                price_high=round(self.profile.val + self.bin_size, 2),
+                volume=0.0,
+                relative_depth=0.35,
+                upper_hvn=self.profile.poc,
+                lower_hvn=self.profile.val,
+                role="SUPPORT"
+            ))
+        if not any(abs(z.center_price - self.profile.vah) <= self.bin_size * 1.5 for z in self.active_lvns):
+            self.active_lvns.append(LVNZone(
+                center_price=self.profile.vah,
+                price_low=round(self.profile.vah - self.bin_size, 2),
+                price_high=round(self.profile.vah + self.bin_size, 2),
+                volume=0.0,
+                relative_depth=0.35,
+                upper_hvn=self.profile.vah,
+                lower_hvn=self.profile.poc,
+                role="RESISTANCE"
+            ))
+
         self.current_state = "WAITING_FOR_LVN"
         self._flip_counts.clear()
 
@@ -798,37 +829,11 @@ class FRVPLVNEngine:
     def get_engaged_lvn(self, price: float, tolerance: float = 3.0) -> Optional[LVNZone]:
         """
         Checks if current price is inside or within tolerance of any marked LVN
-        or touching Value Area boundary extremes (VAL/VAH) for Sweep & Reclaim.
+        or Value Area extreme shelf registered in `self.active_lvns`.
         """
         for lvn in self.active_lvns:
             if lvn.contains_or_near(price, tolerance=tolerance):
                 return lvn
-
-        # Secondary structural location: Value Area High / Low extreme shelf
-        if self.profile:
-            va_tol = self.bin_size * 1.0
-            if abs(price - self.profile.val) <= va_tol:
-                return LVNZone(
-                    center_price=self.profile.val,
-                    price_low=round(self.profile.val - self.bin_size, 2),
-                    price_high=round(self.profile.val + self.bin_size, 2),
-                    volume=0.0,
-                    relative_depth=0.35,
-                    upper_hvn=self.profile.poc,
-                    lower_hvn=self.profile.val,
-                    role="SUPPORT"
-                )
-            if abs(price - self.profile.vah) <= va_tol:
-                return LVNZone(
-                    center_price=self.profile.vah,
-                    price_low=round(self.profile.vah - self.bin_size, 2),
-                    price_high=round(self.profile.vah + self.bin_size, 2),
-                    volume=0.0,
-                    relative_depth=0.35,
-                    upper_hvn=self.profile.vah,
-                    lower_hvn=self.profile.poc,
-                    role="RESISTANCE"
-                )
         return None
 
     def check_cvd_expansion(self, direction: str) -> Tuple[bool, str]:

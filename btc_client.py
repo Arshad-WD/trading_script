@@ -135,7 +135,7 @@ def fetch_btc_l2_snapshot(symbol: str = "BTCUSDT", limit: int = 10) -> dict:
 
     return {
         "symbol": symbol,
-        "timestamp": datetime.now(),
+        "timestamp": datetime.now(IST).replace(tzinfo=None),
         "ltp": ltp,
         "best_5_buy": bids[:5],
         "best_5_sell": asks[:5],
@@ -194,7 +194,7 @@ class BTCWebSocketFeed:
                         asks = self._latest_depth["asks"]
                         self.on_trade_cb({
                             "symbol": self.symbol.upper(),
-                            "timestamp": datetime.now(),
+                            "timestamp": datetime.now(IST).replace(tzinfo=None),
                             "ltp": price,
                             "volume": qty,
                             "side": side,
@@ -204,7 +204,10 @@ class BTCWebSocketFeed:
                             "total_sell_qty": int(sum(a["qty"] for a in asks) * 1000),
                         })
 
-                self._ws = websocket.WebSocketApp(url, on_message=on_message)
+                def on_error(ws, err):
+                    logger.warning(f"BTC WebSocket error: {err}")
+
+                self._ws = websocket.WebSocketApp(url, on_message=on_message, on_error=on_error)
                 self._ws.run_forever(ping_interval=20, ping_timeout=10)
             except Exception as e:
                 logger.warning(f"BTC WebSocket reconnect: {e}")

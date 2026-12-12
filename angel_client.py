@@ -112,12 +112,18 @@ class AngelClientManager:
                 return []
 
         if exchange_tokens is None:
+            nfo_tokens = [
+                t for t in [
+                    config.ANGEL_TOKENS.get("NIFTY_FUT", {}).get("token"),
+                    config.ANGEL_TOKENS.get("BANKNIFTY_FUT", {}).get("token"),
+                ] if t
+            ]
             exchange_tokens = {
                 "NSE": [
                     config.ANGEL_TOKENS["NIFTY_SPOT"]["token"],
                     config.ANGEL_TOKENS["BANKNIFTY_SPOT"]["token"],
                 ],
-                "NFO": [config.ANGEL_TOKENS["NIFTY_FUT"]["token"]],
+                "NFO": nfo_tokens,
                 "MCX": [config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"]],
             }
 

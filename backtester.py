@@ -351,21 +351,61 @@ def _calc_ema(values: list, period: int) -> float:
     return ema
 
 
+def _fetch_smartapi_candles_chunked(
+    smart,
+    exchange: str,
+    token: str,
+    from_dt: datetime,
+    to_dt: datetime,
+    chunk_days: int = 22,
+) -> list:
+    """Fetches SmartAPI 3-min candles across multi-month windows in 22-day chunks with rate-limit retry."""
+    all_rows = []
+    cur_start = from_dt
+    while cur_start < to_dt:
+        cur_end = min(to_dt, cur_start + timedelta(days=chunk_days))
+        params = {
+            "exchange": exchange,
+            "symboltoken": token,
+            "interval": "THREE_MINUTE",
+            "fromdate": cur_start.strftime("%Y-%m-%d 09:00"),
+            "todate": cur_end.strftime("%Y-%m-%d 23:30"),
+        }
+        batch = []
+        for attempt in range(4):
+            time.sleep(0.5 if attempt == 0 else 1.5 * attempt)
+            try:
+                resp = smart.getCandleData(params)
+                if resp and resp.get("status") and resp.get("data"):
+                    batch = resp.get("data", []) or []
+                    break
+            except Exception as e:
+                logger.debug(f"SmartAPI chunk fetch attempt {attempt+1}/4 error for {token}: {e}")
+                continue
+        all_rows.extend(batch)
+        cur_start = cur_end + timedelta(days=1)
+
+    dedup = {row[0]: row for row in all_rows if len(row) >= 6}
+    return [dedup[k] for k in sorted(dedup.keys())]
+
+
 def run_frvp_historical_backtest(
     symbol: str = "ALL",
     days: int = 28,
     verbose: bool = True,
     crude_start_hhmm: int = 1330,
     nifty_anchor_time: str = "09:21",
+    return_stats: bool = False,
 ):
     """
     Executes a multi-session institutional backtest of the Fixed Range Volume Profile (FRVP)
     and Low Volume Node (LVN) Playbook on real historical candles across:
       - NIFTY Futures (NFO 3-min candles, Bin 12.5 pts)
+      - BANKNIFTY Futures (NFO 3-min candles, Bin 25.0 pts)
       - CRUDEOIL Futures (MCX 3-min candles, Bin 4.0 pts)
       - BTCUSDT (Binance 15-min candles + Exact Taker Delta, 03:30->03:30 IST anchor, Bin $150)
 
-    Anchor Modes for NIFTY:
+    Anchor Modes for NIFTY / BANKNIFTY:
       - '09:21' (Satyam Sharma Playbook Standard: Prev Session -> 09:21 AM opening discovery)
       - '09:15' (TradingView soumen999 Standard: Prev 09:15 AM -> Current 09:15 AM pre-market drawing)
     """
@@ -373,8 +413,8 @@ def run_frvp_historical_backtest(
     import config
     from frvp_lvn_engine import FixedRangeVolumeProfile, LVNZone, synthesize_candle_footprint
 
-    targets = ["NIFTY", "CRUDEOIL", "BTC"] if symbol.upper() == "ALL" else [symbol.upper()]
-    need_angel = any(t in ("NIFTY", "CRUDEOIL") for t in targets)
+    targets = ["NIFTY", "BANKNIFTY", "CRUDEOIL", "BTC"] if symbol.upper() == "ALL" else [symbol.upper()]
+    need_angel = any(t in ("NIFTY", "BANKNIFTY", "CRUDEOIL") for t in targets)
 
     smart = None
     if need_angel:
@@ -387,20 +427,22 @@ def run_frvp_historical_backtest(
             if not auth_resp.get("status"):
                 print(f"❌ Angel One authentication failed: {auth_resp.get('message')}")
                 if "BTC" not in targets:
-                    return
+                    return {} if return_stats else None
                 targets = [t for t in targets if t == "BTC"]
         except Exception as e:
             print(f"❌ Angel One connection error: {e}")
             if "BTC" not in targets:
-                return
+                return {} if return_stats else None
             targets = [t for t in targets if t == "BTC"]
 
     with open(Path(__file__).parent / "instruments_cache.json") as f:
         cache = json.load(f)
 
+    summary_by_symbol = {}
+
     for sym in targets:
         print("\n" + "="*70)
-        print(f"   🏆 INSTITUTIONAL FRVP & LVN HISTORICAL BACKTEST: {sym}")
+        print(f"   🏆 INSTITUTIONAL FRVP & LVN HISTORICAL BACKTEST: {sym} ({days}d)")
         print("="*70)
 
         now = datetime.now()
@@ -414,7 +456,7 @@ def run_frvp_historical_backtest(
             cutoff_time_str = "03:30"
             trade_start_hhmm = 0
             eod_cutoff_hhmm = 2359
-            btc_days = max(days, 35)
+            btc_days = max(days, 21)
             print(f"Fetching {sym}USDT 15-min candles + Exact Exchange Taker Delta (past {btc_days} days)...")
             btc_bars = fetch_btc_klines("15m", days=btc_days, symbol="BTCUSDT")
             if not btc_bars:
@@ -433,7 +475,15 @@ def run_frvp_historical_backtest(
                 lot_size = 25
                 cutoff_time_str = nifty_anchor_time
                 trade_start_hhmm = 918 if nifty_anchor_time == "09:15" else 925
-                eod_cutoff_hhmm = 1505
+                eod_cutoff_hhmm = 1435
+            elif sym == "BANKNIFTY":
+                token = cache.get("BANKNIFTY_FUT", {}).get("token", "58872")
+                exchange = "NFO"
+                bin_size = 25.0
+                lot_size = 15
+                cutoff_time_str = nifty_anchor_time
+                trade_start_hhmm = 918 if nifty_anchor_time == "09:15" else 925
+                eod_cutoff_hhmm = 1435
             else:  # CRUDEOIL
                 token = cache.get("CRUDEOIL_FUT", {}).get("token", "576264")
                 exchange = "MCX"
@@ -443,21 +493,8 @@ def run_frvp_historical_backtest(
                 trade_start_hhmm = crude_start_hhmm
                 eod_cutoff_hhmm = 2245
 
-            params = {
-                "exchange": exchange,
-                "symboltoken": token,
-                "interval": "THREE_MINUTE",
-                "fromdate": from_dt.strftime("%Y-%m-%d 09:00"),
-                "todate": now.strftime("%Y-%m-%d 23:30")
-            }
-
             print(f"Fetching {sym} 3-min candles ({exchange} Token: {token}) from {from_dt.date()} to {now.date()}...")
-            try:
-                resp = smart.getCandleData(params)
-                raw_candles = resp.get("data", []) if resp else []
-            except Exception as e:
-                print(f"Candle fetch error for {sym}: {e}")
-                continue
+            raw_candles = _fetch_smartapi_candles_chunked(smart, exchange, token, from_dt, now)
 
             if not raw_candles:
                 print(f"No candle data found for {sym}.")
@@ -571,7 +608,9 @@ def run_frvp_historical_backtest(
 
             busy_until_idx = -1
             session_trade_count = 0
+            session_loss_count = 0
             MAX_TRADES_PER_DAY = 3
+            MAX_LOSSES_PER_DAY = 3 if is_btc else 2
 
             for c_idx, candle in enumerate(session_candles):
                 b_key = (candle["dt"].date(), candle["dt"].hour, candle["dt"].minute // 15)
@@ -609,7 +648,7 @@ def run_frvp_historical_backtest(
                             n["flips"] += 1
                             n["consec_beyond"] = 0
 
-                if c_idx <= busy_until_idx or session_trade_count >= MAX_TRADES_PER_DAY:
+                if c_idx <= busy_until_idx or session_trade_count >= MAX_TRADES_PER_DAY or session_loss_count >= MAX_LOSSES_PER_DAY:
                     continue
 
                 if not is_btc:
@@ -617,7 +656,7 @@ def run_frvp_historical_backtest(
                     if hhmm < trade_start_hhmm or hhmm > eod_cutoff_hhmm:
                         continue
                     # NSE Institutional Lunch Chop Guard (11:45 - 13:15 IST)
-                    if sym == "NIFTY" and 1145 <= hhmm <= 1315:
+                    if sym in ("NIFTY", "BANKNIFTY") and 1145 <= hhmm <= 1315:
                         continue
 
                 prior_10 = session_candles[max(0, c_idx - 10): c_idx]
@@ -673,22 +712,27 @@ def run_frvp_historical_backtest(
                             continue
                         if mtf_trend == "BEARISH" and not val_sweep:
                             continue
-                        if c_close > lvn.price_high + max(bin_size * 2.5, atr * 0.8):
+                        max_chase = max(bin_size * 2.5, atr * 0.8) if is_btc else (bin_size * 2.5)
+                        if c_close > lvn.price_high + max_chase:
                             continue
 
                         entry = c_close
                         sl = round(min(lvn.price_low - bin_size * 1.5, c_low - max(bin_size, atr * 0.4)), 2)
                         risk = max(bin_size * 1.5, round(entry - sl, 2))
-                        if poc > entry + risk:
+                        poc_r = 1.0 if is_btc else 1.15
+                        tgt_r = 1.2 if is_btc else 1.3
+                        if poc >= entry + risk * poc_r:
                             tp1 = round(poc, 2)
-                            tp2 = round(max(lvn.upper_hvn, profile.vah, tp1 + risk), 2)
+                            tp2 = round(max(lvn.upper_hvn, profile.vah, entry + risk * (1.0 if is_btc else 2.5) if is_btc else entry + risk * 2.5), 2)
+                            if is_btc:
+                                tp2 = round(max(lvn.upper_hvn, profile.vah, tp1 + risk), 2)
                         else:
                             tgt = max(lvn.upper_hvn, profile.vah)
-                            tp1 = round(tgt, 2) if tgt >= entry + risk * 1.2 else round(entry + risk * 2.0, 2)
+                            tp1 = round(tgt, 2) if tgt >= entry + risk * tgt_r else round(entry + risk * 2.0, 2)
                             tp2 = round(max(tp1 + risk * 1.5, entry + risk * 3.0), 2)
 
                         reward1 = round(tp1 - entry, 2)
-                        if reward1 / risk < 1.1:
+                        if reward1 / risk < (1.1 if is_btc else 1.15):
                             continue
 
                         trade_res = _simulate_trade_candles(session_candles[c_idx + 1:], entry, sl, tp1, tp2, "LONG")
@@ -716,6 +760,8 @@ def run_frvp_historical_backtest(
                         trades.append(trade_record)
                         busy_until_idx = c_idx + trade_res["held_bars"]
                         session_trade_count += 1
+                        if trade_res["pts"] <= 0:
+                            session_loss_count += 1
                         if verbose:
                             print(f"  👉 [{trade_record['time']}] LONG ({setup_tag}) @ {entry:.2f} (SL: {sl:.2f}, TP1: {tp1:.2f}) -> {trade_res['result']} ({trade_res['pts']:+.2f} pts | {curr_sym_sign}{trade_record['pnl_inr']:+,.0f})")
                         break
@@ -756,22 +802,25 @@ def run_frvp_historical_backtest(
                             continue
                         if mtf_trend == "BULLISH" and not vah_sweep:
                             continue
-                        if c_close < lvn.price_low - max(bin_size * 2.5, atr * 0.8):
+                        max_chase = max(bin_size * 2.5, atr * 0.8) if is_btc else (bin_size * 2.5)
+                        if c_close < lvn.price_low - max_chase:
                             continue
 
                         entry = c_close
                         sl = round(max(lvn.price_high + bin_size * 1.5, c_high + max(bin_size, atr * 0.4)), 2)
                         risk = max(bin_size * 1.5, round(sl - entry, 2))
-                        if poc < entry - risk:
+                        poc_r = 1.0 if is_btc else 1.15
+                        tgt_r = 1.2 if is_btc else 1.3
+                        if poc <= entry - risk * poc_r:
                             tp1 = round(poc, 2)
-                            tp2 = round(min(lvn.lower_hvn, profile.val, tp1 - risk), 2)
+                            tp2 = round(min(lvn.lower_hvn, profile.val, tp1 - risk) if is_btc else min(lvn.lower_hvn, profile.val, entry - risk * 2.5), 2)
                         else:
                             tgt = min(lvn.lower_hvn, profile.val)
-                            tp1 = round(tgt, 2) if tgt <= entry - risk * 1.2 else round(entry - risk * 2.0, 2)
+                            tp1 = round(tgt, 2) if tgt <= entry - risk * tgt_r else round(entry - risk * 2.0, 2)
                             tp2 = round(min(tp1 - risk * 1.5, entry - risk * 3.0), 2)
 
                         reward1 = round(entry - tp1, 2)
-                        if reward1 / risk < 1.1:
+                        if reward1 / risk < (1.1 if is_btc else 1.15):
                             continue
 
                         trade_res = _simulate_trade_candles(session_candles[c_idx + 1:], entry, sl, tp1, tp2, "SHORT")
@@ -799,11 +848,16 @@ def run_frvp_historical_backtest(
                         trades.append(trade_record)
                         busy_until_idx = c_idx + trade_res["held_bars"]
                         session_trade_count += 1
+                        if trade_res["pts"] <= 0:
+                            session_loss_count += 1
                         if verbose:
                             print(f"  👉 [{trade_record['time']}] SHORT ({setup_tag}) @ {entry:.2f} (SL: {sl:.2f}, TP1: {tp1:.2f}) -> {trade_res['result']} ({trade_res['pts']:+.2f} pts | {curr_sym_sign}{trade_record['pnl_inr']:+,.0f})")
                         break
 
-        _print_frvp_summary(trades, sym, lot_size)
+        summary_by_symbol[sym] = _print_frvp_summary(trades, sym, lot_size)
+
+    if return_stats:
+        return summary_by_symbol
 
 
 def _simulate_trade_candles(candles: list, entry: float, sl: float, tp1: float, tp2: float, direction: str) -> dict:
@@ -909,10 +963,10 @@ def _simulate_trade_candles(candles: list, entry: float, sl: float, tp1: float, 
         return {"result": res, "exit_price": final_close, "pts": round(pts, 2), "held_bars": len(candles)}
 
 
-def _print_frvp_summary(trades: list, symbol: str, lot_size: int):
+def _print_frvp_summary(trades: list, symbol: str, lot_size: int) -> dict:
     if not trades:
         print(f"\nNo trades executed for {symbol}.")
-        return
+        return {"symbol": symbol, "trades": 0, "win_rate": 0.0, "profit_factor": 0.0, "gross_pnl": 0.0, "net_pnl": 0.0}
 
     total = len(trades)
     wins = [t for t in trades if t["pts"] > 0]
@@ -968,9 +1022,8 @@ def _print_frvp_summary(trades: list, symbol: str, lot_size: int):
         print(f"  Net After Fees (1 BTC)      : {cur}{net_pnl - est_fees:+,.2f}")
     else:
         # Indian Futures round-trip transaction costs + 1-tick slippage
-        # Brokerage ₹40 RT + STT/CTT (0.02%/0.01% sell) + Exchange/SEBI/Stamp/GST + Slippage
         is_crude = ("CRUDE" in symbol.upper())
-        slippage_pts_rt = 1.0 if is_crude else 2.0
+        slippage_pts_rt = 1.0 if is_crude else (4.0 if "BANKNIFTY" in symbol.upper() else 2.0)
         est_fees = 0.0
         for t in trades:
             notional = t["entry"] * lot_size
@@ -989,6 +1042,57 @@ def _print_frvp_summary(trades: list, symbol: str, lot_size: int):
     print(f"  Max Consecutive Losses      : {max_consec}")
     print("="*70 + "\n")
 
+    return {
+        "symbol": symbol,
+        "trades": total,
+        "wins": len(wins),
+        "win_rate": round(win_rate, 1),
+        "profit_factor": round(profit_factor, 2),
+        "net_pts": round(net_pts, 2),
+        "gross_pnl": round(net_pnl, 2),
+        "est_fees": round(est_fees, 2),
+        "net_pnl": round(net_pnl - est_fees, 2),
+        "max_dd_pts": round(max_dd_pts, 2),
+    }
+
+
+def run_multi_window_backtest(
+    symbol: str = "ALL",
+    windows: tuple = (14, 28, 45),
+    crude_start_hhmm: int = 920,
+    nifty_anchor_time: str = "09:21",
+) -> dict:
+    """Runs walk-forward multi-window backtests across specified lookbacks and prints comparison matrix."""
+    matrix = {}
+    for w in windows:
+        print(f"\n{'#'*70}")
+        print(f"   📊 WALK-FORWARD WINDOW: PAST {w} DAYS")
+        print(f"{'#'*70}")
+        res = run_frvp_historical_backtest(
+            symbol=symbol,
+            days=w,
+            verbose=False,
+            crude_start_hhmm=crude_start_hhmm,
+            nifty_anchor_time=nifty_anchor_time,
+            return_stats=True,
+        )
+        matrix[w] = res
+
+    print("\n" + "="*82)
+    print("   📊 MULTI-WINDOW BACKTEST MATRIX SUMMARY")
+    print("="*82)
+    print(f"  {'Window':<8} | {'Asset':<10} | {'Trades':<6} | {'WinRate':<8} | {'PF':<6} | {'Gross PnL':<14} | {'Net After Fees':<14}")
+    print("  " + "-"*78)
+    for w in windows:
+        for sym, st in (matrix.get(w) or {}).items():
+            cur = "$" if "BTC" in sym else "₹"
+            print(
+                f"  {str(w)+'d':<8} | {sym:<10} | {st['trades']:<6} | {st['win_rate']:>5.1f}%  | "
+                f"{st['profit_factor']:<6.2f} | {cur}{st['gross_pnl']:>+11,.2f} | {cur}{st['net_pnl']:>+11,.2f}"
+            )
+    print("="*82 + "\n")
+    return matrix
+
 
 # ─── CLI entry ────────────────────────────────────────────────────────────────
 
@@ -997,18 +1101,25 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Institutional Backtester")
     parser.add_argument("--strategy",    choices=["frvp", "csv"], default="frvp", help="Strategy to backtest (default: frvp)")
-    parser.add_argument("--symbol",      choices=["NIFTY", "CRUDEOIL", "BTC", "ALL"], default="ALL", help="Asset symbol (default: ALL)")
+    parser.add_argument("--symbol",      choices=["NIFTY", "BANKNIFTY", "CRUDEOIL", "BTC", "ALL"], default="ALL", help="Asset symbol (default: ALL)")
     parser.add_argument("--days",        type=int, default=28, help="Historical days to backtest (default: 28)")
+    parser.add_argument("--suite",       action="store_true", help="Run multiple rolling windows (14d, 28d, 45d)")
     parser.add_argument("--crude-start", type=int, default=1330, help="Crude entry start HHMM IST (default: 1330 London/US session)")
-    parser.add_argument("--nifty-anchor", choices=["09:21", "09:15"], default="09:21", help="NIFTY FRVP anchor cutoff (default: 09:21)")
+    parser.add_argument("--nifty-anchor", choices=["09:21", "09:15"], default="09:21", help="NIFTY/BANKNIFTY FRVP anchor cutoff (default: 09:21)")
     parser.add_argument("--last",        type=int, default=None, help="(csv mode) Only backtest last N signals")
     parser.add_argument("--show-trades", action="store_true",    help="Print per-trade details")
     args = parser.parse_args()
 
     if args.strategy == "frvp":
-        run_frvp_historical_backtest(
-            symbol=args.symbol, days=args.days, verbose=True,
-            crude_start_hhmm=args.crude_start, nifty_anchor_time=args.nifty_anchor
-        )
+        if args.suite:
+            run_multi_window_backtest(
+                symbol=args.symbol, windows=(14, 28, 45),
+                crude_start_hhmm=args.crude_start, nifty_anchor_time=args.nifty_anchor
+            )
+        else:
+            run_frvp_historical_backtest(
+                symbol=args.symbol, days=args.days, verbose=True,
+                crude_start_hhmm=args.crude_start, nifty_anchor_time=args.nifty_anchor
+            )
     else:
         run_backtest(limit=args.last, verbose=args.show_trades)

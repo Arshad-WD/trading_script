@@ -167,7 +167,21 @@ class WebSocketFeed:
             logger.error("Angel One client not authenticated. Cannot start WebSocket.")
             return
 
-        self._ws = SmartWebSocketV2(
+        class _CompatSmartWebSocketV2(SmartWebSocketV2):
+            """Fixes SmartApi==1.5.5 on_close arity mismatch with websocket-client>=1.0."""
+
+            def _on_close(self, wsapp, *args):
+                try:
+                    self.on_close(wsapp, *args)
+                except TypeError:
+                    self.on_close(wsapp)
+
+            def _on_error(self, wsapp, error):
+                if getattr(self, "DISCONNECT_FLAG", False):
+                    return
+                super()._on_error(wsapp, error)
+
+        self._ws = _CompatSmartWebSocketV2(
             auth_token=client.jwt_token,
             api_key=client.api_key,
             client_code=client.client_code,
@@ -469,11 +483,13 @@ def build_callbacks(
             state_ref["prev_fut_oi"] = fut_oi
         state_ref["prev_fut_price"] = fut_ltp
 
-        # Whale / Iceberg + Sliced Order detection (with real Quote-Rule side!)
+        # Whale / Iceberg + Sliced Order detection (with real Quote-Rule side + real CVD!)
+        fut_cvd = frvp_engine_nifty.footprint_aggregator.cum_delta if frvp_engine_nifty else 0.0
         if inc_vol > 0 and levels_ref:
             resolved = iceberg_detector.on_tick(
                 timestamp=now, price=fut_ltp,
                 incremental_volume=inc_vol, side=side,
+                cum_delta=fut_cvd,
                 symbol="NSE:NIFTY-I",
                 call_wall=levels_ref.get("call_wall", 0),
                 put_wall=levels_ref.get("put_wall", 0)
@@ -589,13 +605,15 @@ def build_callbacks(
             notifier=notifier,
         )
 
-        # Whale / Iceberg + Sliced Order detection for Crude Oil
+        # Whale / Iceberg + Sliced Order detection for Crude Oil (with real CVD!)
         call_wall = round(ltp / 50) * 50 + 50
         put_wall  = round(ltp / 50) * 50 - 50
+        crude_cvd = frvp_engine_crude.footprint_aggregator.cum_delta if frvp_engine_crude else 0.0
         if inc_vol > 0 and iceberg_detector_crude:
             resolved = iceberg_detector_crude.on_tick(
                 timestamp=now, price=ltp,
                 incremental_volume=inc_vol, side=side,
+                cum_delta=crude_cvd,
                 symbol="MCX:CRUDEOIL",
                 call_wall=call_wall, put_wall=put_wall
             )
@@ -667,9 +685,10 @@ def build_callbacks(
         )
 
         if inc_vol > 0 and iceberg_detector_bn:
+            bn_cvd = frvp_engine_bn.footprint_aggregator.cum_delta if frvp_engine_bn else 0.0
             resolved = iceberg_detector_bn.on_tick(
                 timestamp=now, price=bn_ltp, incremental_volume=inc_vol,
-                side=side, symbol="NSE:BANKNIFTY-I",
+                side=side, cum_delta=bn_cvd, symbol="NSE:BANKNIFTY-I",
             )
             for a in resolved:
                 state_ref["last_bn_whale"] = a

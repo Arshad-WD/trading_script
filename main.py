@@ -502,7 +502,7 @@ def run_angel_live(with_btc: bool = False):
         f"Live Ticks Streaming Active!"
     ))
 
-    btc_feed = start_btc_stream_worker(notifier, sig_logger) if with_btc else None
+    btc_feed = start_btc_stream_worker(notifier, sig_logger, tick_recorder=tick_recorder) if with_btc else None
 
     try:
         feed.start()
@@ -518,7 +518,7 @@ def run_angel_live(with_btc: bool = False):
         print("[INFO] WebSocket feed stopped. Goodbye.", flush=True)
 
 
-def start_btc_stream_worker(notifier, sig_logger):
+def start_btc_stream_worker(notifier, sig_logger, tick_recorder=None):
     """Starts 24/7 zero-auth Binance BTCUSDT WebSocket L2 + FRVP engine in a background thread."""
     from btc_client import BTCWebSocketFeed
     from dom_analyzer import DOMOrderBookAnalyzer
@@ -570,6 +570,9 @@ def start_btc_stream_worker(notifier, sig_logger):
         )
         side = tick.get("side") or dom_state["side"]
 
+        if tick_recorder and vol > 0:
+            tick_recorder.record("BTCUSDT", now, ltp, vol, side, dom_imbalance=dom_state.get("dom_imbalance_ratio", 1.0))
+
         btc_tracker.on_tick(
             symbol="BTCUSDT", price=ltp, timestamp=now,
             inc_vol=vol, side=side, notifier=notifier,
@@ -577,11 +580,16 @@ def start_btc_stream_worker(notifier, sig_logger):
 
         resolved = btc_iceberg.on_tick(
             timestamp=now, price=ltp, incremental_volume=vol,
-            side=side, symbol="BINANCE:BTCUSDT",
+            side=side, cum_delta=btc_frvp.footprint_aggregator.cum_delta,
+            symbol="BINANCE:BTCUSDT",
         )
         for a in resolved:
             btc_state["last_whale"] = a
             notifier.send_alert("BTC WHALE ABSORPTION", a["formatted_message"])
+
+        sliced_btc = btc_iceberg.check_sliced_order(symbol="BINANCE:BTCUSDT")
+        if sliced_btc:
+            notifier.send_alert("BTC SLICED ICEBERG ORDER", sliced_btc["formatted_message"])
 
         sig = btc_frvp.on_tick(
             timestamp=now, price=ltp, volume=vol, side=side,
@@ -619,7 +627,8 @@ def run_btc_live():
     print("="*65 + "\n", flush=True)
     notifier = TelegramNotifier()
     sig_logger = SignalLogger()
-    btc_feed = start_btc_stream_worker(notifier, sig_logger)
+    tick_recorder = TickRecorder()
+    btc_feed = start_btc_stream_worker(notifier, sig_logger, tick_recorder=tick_recorder)
     notifier.send_alert("SYSTEM", "🚀 BTCUSDT 24/7 Live Orderflow Engine ACTIVE (L2 DOM + FRVP + Taker Delta)")
     try:
         while True:
@@ -627,6 +636,7 @@ def run_btc_live():
     except KeyboardInterrupt:
         print("\n[INFO] Stopping BTC feed…", flush=True)
         btc_feed.stop()
+        tick_recorder.flush()
 
 
 if __name__ == "__main__":

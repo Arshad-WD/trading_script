@@ -1,7 +1,11 @@
 import argparse
+import json
+import os
+import threading
 import time
 import random
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import config
 from angel_client import AngelClientManager
 from vwap_tracker import VWAPTracker
@@ -22,6 +26,41 @@ from live_trade_tracker import LiveTradeTracker
 from tick_recorder import TickRecorder
 from frvp_lvn_engine import FRVPLVNEngine, fetch_and_calibrate_smartapi, fetch_and_calibrate_btc, create_default_calibrated_engine
 
+_health_server_started = False
+
+
+def _start_health_server() -> None:
+    """Starts a tiny HTTP /health endpoint on $PORT (default 8080) for blitz.cloud / PaaS healthchecks."""
+    global _health_server_started
+    if _health_server_started:
+        return
+    port = int(os.getenv("PORT", "8080"))
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({
+                "status": "ok",
+                "service": "trading-engine",
+                "ist": MarketHours.now_ist().isoformat(),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+        threading.Thread(target=server.serve_forever, daemon=True, name="HealthServer").start()
+        _health_server_started = True
+        print(f"[HEALTH] HTTP healthcheck listening on 0.0.0.0:{port}/health", flush=True)
+    except OSError as e:
+        print(f"[HEALTH] Healthcheck server skipped ({e})", flush=True)
+
+
 def display_economic_news() -> list:
     """
     Fetches and displays upcoming high-impact economic news from ForexFactory.
@@ -41,6 +80,7 @@ def run_simulation():
     Simulates real market conditions with Nifty & BankNifty live ticks,
     whale volume surges, iceberg absorption, sliced orders, and option chain levels.
     """
+    _start_health_server()
     print("\n" + "="*65, flush=True)
     print("   STARTING REALISTIC MARKET ENGINE (SIMULATION MODE)", flush=True)
     print("="*65 + "\n", flush=True)
@@ -229,6 +269,7 @@ def run_angel_live(with_btc: bool = False):
       - Live option chain levels refreshed every 5 min (option_chain_fetcher)
       - Multi-Asset VWAP, Iceberg & Whale absorption monitoring
     """
+    _start_health_server()
     print("\n" + "="*65, flush=True)
     print("   CONNECTING TO LIVE ANGEL ONE SMARTAPI (MULTI-ASSET FEED)", flush=True)
     print("="*65 + "\n", flush=True)
@@ -572,6 +613,7 @@ def start_btc_stream_worker(notifier, sig_logger):
 
 def run_btc_live():
     """Standalone 24/7 BTCUSDT live orderflow engine (Zero broker API keys required)."""
+    _start_health_server()
     print("\n" + "="*65, flush=True)
     print("   CONNECTING TO 24/7 BTCUSDT LIVE ORDERFLOW (BINANCE PUBLIC)", flush=True)
     print("="*65 + "\n", flush=True)

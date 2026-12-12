@@ -3,4 +3,12 @@ __pycache__/
 *.pyc
 .git
 .gitignore
+.env
 *.log
+logs/
+trading_script.zip
+course_videos/
+gdrive_page.html
+course_tree.json
+.idea/
+.vscode/

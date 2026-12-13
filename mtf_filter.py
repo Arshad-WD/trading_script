@@ -106,9 +106,21 @@ class MultiTimeframeFilter:
         # Look back 6 days to get enough 15m candles for accurate EMA 21 across weekends/holidays
         from_dt = now - timedelta(days=6)
 
-        token_key = "CRUDEOIL_FUT" if "CRUDE" in self.symbol.upper() else "NIFTY_FUT"
+        sym_u = self.symbol.upper()
+        if "GOLD" in sym_u:
+            token_key, default_exch = "GOLD_FUT", "MCX"
+        elif "CRUDE" in sym_u:
+            token_key, default_exch = "CRUDEOIL_FUT", "MCX"
+        elif "SENSEX" in sym_u:
+            token_key, default_exch = "SENSEX_FUT", "BFO"
+        elif "FINNIFTY" in sym_u:
+            token_key, default_exch = "FINNIFTY_FUT", "NFO"
+        elif "BANKNIFTY" in sym_u:
+            token_key, default_exch = "BANKNIFTY_FUT", "NFO"
+        else:
+            token_key, default_exch = "NIFTY_FUT", "NFO"
         token = self.token or config.ANGEL_TOKENS[token_key]["token"]
-        exchange = self.exchange or ("MCX" if token_key == "CRUDEOIL_FUT" else "NFO")
+        exchange = self.exchange or config.ANGEL_TOKENS.get(token_key, {}).get("exchange", default_exch)
 
         params = {
             "exchange": exchange,

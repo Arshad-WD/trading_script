@@ -11,10 +11,31 @@
     "expiry": "2026-12-29",
     "exchange": "NFO"
   },
+  "FINNIFTY_FUT": {
+    "token": "58873",
+    "symbol": "FINNIFTY29DEC26FUT",
+    "expiry": "2026-12-29",
+    "exchange": "NFO",
+    "lotsize": 60
+  },
+  "SENSEX_FUT": {
+    "token": "1145756",
+    "symbol": "SENSEX26DECFUT",
+    "expiry": "2026-12-31",
+    "exchange": "BFO",
+    "lotsize": 20
+  },
   "CRUDEOIL_FUT": {
     "token": "576264",
     "symbol": "CRUDEOIL18DEC26FUT",
     "expiry": "2026-12-18",
     "exchange": "MCX"
+  },
+  "GOLD_FUT": {
+    "token": "578779",
+    "symbol": "GOLDM05JAN27FUT",
+    "expiry": "2027-01-05",
+    "exchange": "MCX",
+    "lotsize": 100
   }
 }

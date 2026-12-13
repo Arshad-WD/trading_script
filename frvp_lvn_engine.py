@@ -46,12 +46,19 @@ INDEX_POINT_SCALES: Dict[str, Dict[str, float]] = {
         "footprint_bin": 5.0,
         "min_imb_vol": 25.0,
     },
+    "FINNIFTY": {
+        "point_scale": 1.0,
+        "row_size": 2.0,
+        "profile_bin": 12.5,
+        "footprint_bin": 2.5,
+        "min_imb_vol": 1.0,
+    },
     "SENSEX": {
         "point_scale": 3.25,
         "row_size": 6.5,
         "profile_bin": 32.5,
         "footprint_bin": 6.5,
-        "min_imb_vol": 30.0,
+        "min_imb_vol": 2.0,
     },
     "CRUDEOIL": {
         "point_scale": 2.0,
@@ -60,6 +67,20 @@ INDEX_POINT_SCALES: Dict[str, Dict[str, float]] = {
         "footprint_bin": 2.0,
         "min_imb_vol": 5.0,
     },
+    "GOLDM": {
+        "point_scale": 20.0,
+        "row_size": 60.0,
+        "profile_bin": 250.0,
+        "footprint_bin": 60.0,
+        "min_imb_vol": 10.0,
+    },
+    "GOLD": {
+        "point_scale": 20.0,
+        "row_size": 60.0,
+        "profile_bin": 250.0,
+        "footprint_bin": 60.0,
+        "min_imb_vol": 10.0,
+    },
     "BTC": {
         "point_scale": 12.0,
         "row_size": 25.0,
@@ -67,17 +88,24 @@ INDEX_POINT_SCALES: Dict[str, Dict[str, float]] = {
         "footprint_bin": 25.0,
         "min_imb_vol": 0.5,
     },
+    "ETH": {
+        "point_scale": 0.6,
+        "row_size": 1.5,
+        "profile_bin": 6.0,
+        "footprint_bin": 1.5,
+        "min_imb_vol": 5.0,
+    },
 }
 
 def get_index_specs(symbol: str) -> Dict[str, float]:
     """
     Returns TradingView point scale, row size, profile bin, and footprint bin defaults.
-    Aligns with 'Daily LVN Drawing for Indian markets 9:15am IST to 9:15am IST'.
+    Matches longest key first so BANKNIFTY/FINNIFTY do not collide with NIFTY.
     """
     sym_upper = symbol.upper()
-    for k, v in INDEX_POINT_SCALES.items():
+    for k in sorted(INDEX_POINT_SCALES.keys(), key=len, reverse=True):
         if k in sym_upper:
-            return v
+            return INDEX_POINT_SCALES[k]
     return INDEX_POINT_SCALES["NIFTY"]
 
 
@@ -605,6 +633,8 @@ def synthesize_candle_footprint(
     candle: dict,
     bin_size: float = 2.5,
     min_imb_vol: Optional[float] = None,
+    footprint_bin_size: Optional[float] = None,
+    symbol: str = "",
 ) -> FootprintBar:
     """
     Reconstructs an institutional micro-structural FootprintBar from candle OHLCV data.
@@ -622,18 +652,28 @@ def synthesize_candle_footprint(
     delta = candle.get("delta")
     dt = candle.get("dt", datetime.now())
 
-    # Auto-scale footprint bin size & min imbalance threshold
-    if bin_size > 50.0:  # BTC (Profile Bin $150, Footprint Bin $25)
-        fp_bin = 25.0
+    # Resolve footprint bin size & min imbalance threshold cleanly via specs or bin fallback
+    if symbol:
+        specs = get_index_specs(symbol)
+        fp_bin = footprint_bin_size if footprint_bin_size is not None else specs["footprint_bin"]
+        min_imb = specs["min_imb_vol"] if min_imb_vol is None else min_imb_vol
+    elif bin_size >= 200.0:  # GoldM (Profile Bin 250, Footprint Bin 60)
+        fp_bin = footprint_bin_size if footprint_bin_size is not None else 60.0
+        min_imb = 10.0 if min_imb_vol is None else min_imb_vol
+    elif bin_size > 50.0:  # BTC (Profile Bin $150, Footprint Bin $25)
+        fp_bin = footprint_bin_size if footprint_bin_size is not None else 25.0
         min_imb = 0.5 if min_imb_vol is None else min_imb_vol
-    elif bin_size >= 20.0:  # BankNifty / Sensex (Profile Bin 25.0/32.5, Footprint Bin 5.0)
-        fp_bin = 5.0
+    elif bin_size >= 30.0:  # Sensex (Profile Bin 32.5, Footprint Bin 6.5)
+        fp_bin = footprint_bin_size if footprint_bin_size is not None else 6.5
+        min_imb = 2.0 if min_imb_vol is None else min_imb_vol
+    elif bin_size >= 20.0:  # BankNifty (Profile Bin 25.0, Footprint Bin 5.0)
+        fp_bin = footprint_bin_size if footprint_bin_size is not None else 5.0
         min_imb = 25.0 if min_imb_vol is None else min_imb_vol
-    elif bin_size > 3.0:  # Crude Oil (Profile Bin 4.0, Footprint Bin 2.0)
-        fp_bin = 2.0
+    elif bin_size > 3.0:  # Crude Oil (4.0) / ETH (6.0)
+        fp_bin = footprint_bin_size if footprint_bin_size is not None else (1.5 if abs(bin_size - 6.0) < 0.1 else 2.0)
         min_imb = 5.0 if min_imb_vol is None else min_imb_vol
-    else:  # Nifty (Footprint Bin 2.5)
-        fp_bin = bin_size
+    else:  # Nifty / FinNifty (Footprint Bin 2.5)
+        fp_bin = footprint_bin_size if footprint_bin_size is not None else bin_size
         min_imb = 15.0 if min_imb_vol is None else min_imb_vol
 
     min_p = round(round(l / fp_bin) * fp_bin, 2)
@@ -738,15 +778,16 @@ class FRVPLVNEngine:
         specs = get_index_specs(symbol)
         self.bin_size = bin_size if bin_size is not None else specs["profile_bin"]
         sym_up = symbol.upper()
-        is_btc = "BTC" in sym_up
-        # NIFTY uses pure structural LVNs (excluding 0-vol synthetic VA edges); BANKNIFTY/CRUDEOIL/BTC retain VA edge shelves.
+        self._is_exact_nifty = ("NIFTY" in sym_up) and ("BANKNIFTY" not in sym_up) and ("FINNIFTY" not in sym_up)
+        self._is_crypto = ("BTC" in sym_up) or ("ETH" in sym_up)
+        # Pure structural LVNs on NIFTY only; all other calibrated assets retain VAL/VAH extreme shelves.
         if include_va_shelves is None:
-            self.include_va_shelves = ("NIFTY" not in sym_up) or ("BANKNIFTY" in sym_up)
+            self.include_va_shelves = not self._is_exact_nifty
         else:
             self.include_va_shelves = include_va_shelves
         # Micro footprint keeps fine tick granularity while FRVP uses volatility-scaled bins
-        self.footprint_bin_size = footprint_bin_size or specs["footprint_bin"]
-        bar_dur = 900 if is_btc else 180
+        self.footprint_bin_size = footprint_bin_size if footprint_bin_size is not None else specs["footprint_bin"]
+        bar_dur = 900 if self._is_crypto else 180
         min_imb = specs["min_imb_vol"]
         self.profile: Optional[VolumeProfileResult] = None
         self.active_lvns: List[LVNZone] = []
@@ -825,7 +866,20 @@ class FRVPLVNEngine:
     def _rolling_avg_volume(self) -> float:
         """Computes dynamic rolling average volume across completed bars."""
         sym_up = self.symbol.upper()
-        default_v = 5.0 if "BTC" in sym_up else (200.0 if "CRUDE" in sym_up else 1500.0)
+        if "BTC" in sym_up:
+            default_v = 5.0
+        elif "ETH" in sym_up:
+            default_v = 50.0
+        elif "CRUDE" in sym_up:
+            default_v = 200.0
+        elif "GOLD" in sym_up:
+            default_v = 100.0
+        elif "FINNIFTY" in sym_up:
+            default_v = 10.0
+        elif "SENSEX" in sym_up:
+            default_v = 15.0
+        else:
+            default_v = 1500.0
         if not self.recent_bars:
             return default_v
         vols = [b.volume for b in self.recent_bars[-10:] if b.volume > 0]
@@ -1069,7 +1123,20 @@ class FRVPLVNEngine:
 
         avg_vol = self._rolling_avg_volume()
         sym_up = self.symbol.upper()
-        min_floor = 5.0 if "BTC" in sym_up else (150.0 if "CRUDE" in sym_up else 1000.0)
+        if "BTC" in sym_up:
+            min_floor = 5.0
+        elif "ETH" in sym_up:
+            min_floor = 50.0
+        elif "CRUDE" in sym_up:
+            min_floor = 150.0
+        elif "GOLD" in sym_up:
+            min_floor = 20.0
+        elif "FINNIFTY" in sym_up:
+            min_floor = 1.0
+        elif "SENSEX" in sym_up:
+            min_floor = 5.0
+        else:
+            min_floor = 1000.0
         dyn_vol_thresh = max(min_floor, avg_vol * 1.25)
 
         if not absorption_confirmed and curr_bar and curr_bar.volume >= dyn_vol_thresh:
@@ -1191,23 +1258,23 @@ class FRVPLVNEngine:
 
         if is_d_shape:
             return None
-        if "NIFTY" in sym_up and "BANKNIFTY" not in sym_up and is_p_shape and direction == "LONG":
+        if self._is_exact_nifty and is_p_shape and direction == "LONG":
             return None
 
-        # Candle close rejection strength filter for NIFTY & CRUDEOIL (close_pos >= 0.65)
-        if curr_bar and ("CRUDE" in sym_up or ("NIFTY" in sym_up and "BANKNIFTY" not in sym_up)):
+        # Candle close rejection strength filter for NIFTY, CRUDEOIL & GOLD (close_pos >= 0.65)
+        if curr_bar and (self._is_exact_nifty or "CRUDE" in sym_up or "GOLD" in sym_up):
             bar_rng = curr_bar.high - curr_bar.low
             if bar_rng > 0:
                 cpos = ((curr_bar.close - curr_bar.low) / bar_rng) if direction == "LONG" else ((curr_bar.high - curr_bar.close) / bar_rng)
                 if cpos < 0.65:
                     return None
 
-        # Session VWAP alignment for BANKNIFTY (validated across full 365d Q1-Q4)
-        if "BANKNIFTY" in sym_up and sess_vwap and sess_vwap > 0:
+        # Session VWAP alignment for BANKNIFTY & SENSEX (validated across 365d Q1-Q4)
+        if ("BANKNIFTY" in sym_up or "SENSEX" in sym_up) and sess_vwap and sess_vwap > 0:
             if (direction == "LONG" and price < sess_vwap) or (direction == "SHORT" and price > sess_vwap):
                 return None
 
-        if "BTC" not in sym_up:
+        if not self._is_crypto:
             macro_t = mtf_state.get("trend", "NEUTRAL") if mtf_state else "NEUTRAL"
             if is_b_bear and direction == "LONG" and macro_t != "BULLISH":
                 return None
@@ -1232,7 +1299,7 @@ class FRVPLVNEngine:
         if levels:
             call_wall = levels.get("call_wall", 0.0)
             put_wall = levels.get("put_wall", 0.0)
-            wall_tol = 20.0 if "CRUDE" in sym_up else 40.0
+            wall_tol = 20.0 if "CRUDE" in sym_up else (100.0 if "SENSEX" in sym_up else (250.0 if "GOLD" in sym_up else 40.0))
             if direction == "SHORT" and call_wall > 0 and abs(price - call_wall) <= wall_tol:
                 score += 15
                 confirmations.append(f"Option Call Wall Confluence ({call_wall:,.0f})")
@@ -1250,23 +1317,23 @@ class FRVPLVNEngine:
 
         # Session timing & EOD Liquidity Guard
         ts_time = timestamp.time()
-        if "BTC" in sym_up:
+        if self._is_crypto:
             h = ts_time.hour
             if (6 <= h <= 10) or (19 <= h <= 21):
                 return None
             if time(0, 0) <= ts_time <= time(14, 30):
                 score += 10
-                confirmations.append("BTC Master Guide Prime Window (00:00–14:30 IST, +10 pts)")
-        elif "CRUDE" in sym_up:
+                confirmations.append("Crypto Master Guide Prime Window (00:00–14:30 IST, +10 pts)")
+        elif "CRUDE" in sym_up or "GOLD" in sym_up:
             if ts_time < time(11, 0) or ts_time >= time(22, 45):
                 return None
             if time(18, 30) <= ts_time <= time(22, 30):
                 score += 10
-                confirmations.append("US NYMEX Peak Crude Liquidity Window (+10 pts)")
+                confirmations.append("US NYMEX/COMEX Peak Liquidity Window (+10 pts)")
         else:
             if ts_time >= time(14, 35):
                 return None
-            # NSE Institutional Mid-Day Chop Guard (11:00 - 13:15 IST)
+            # NSE/BSE Institutional Mid-Day Chop Guard (11:00 - 13:15 IST)
             if time(11, 0) <= ts_time <= time(13, 15):
                 return None
 
@@ -1278,16 +1345,16 @@ class FRVPLVNEngine:
         # ── 8. Fixed Risk Management & Satyam Sharma Trailing SOP (Steps 11-13) ─
         # Stop Loss strictly beyond LVN outer boundary + volatility buffer.
         tick_offset = round(self.bin_size * 1.5, 2)
-        is_btc = "BTC" in sym_up
-        poc_r = 1.0 if is_btc else 1.15
-        tgt_r = 1.2 if is_btc else 1.3
+        is_crypto = self._is_crypto
+        poc_r = 1.0 if is_crypto else 1.15
+        tgt_r = 1.2 if is_crypto else 1.3
         if direction == "LONG":
             sl_price = round(lvn.price_low - tick_offset, 2)
             risk = max(self.bin_size * 1.5, round(price - sl_price, 2))
             upper_target = max(lvn.upper_hvn, self.profile.vah)
             if poc >= price + risk * poc_r:
                 tp1 = round(poc, 2)
-                tp2 = round(max(upper_target, tp1 + risk if is_btc else price + risk * 2.5), 2)
+                tp2 = round(max(upper_target, tp1 + risk if is_crypto else price + risk * 2.5), 2)
             else:
                 tp1 = round(upper_target, 2) if upper_target >= price + risk * tgt_r else round(price + risk * 2.0, 2)
                 tp2 = round(max(tp1 + risk * 1.5, price + risk * 3.0), 2)
@@ -1298,7 +1365,7 @@ class FRVPLVNEngine:
             lower_target = min(lvn.lower_hvn, self.profile.val)
             if poc <= price - risk * poc_r:
                 tp1 = round(poc, 2)
-                tp2 = round(min(lower_target, tp1 - risk if is_btc else price - risk * 2.5), 2)
+                tp2 = round(min(lower_target, tp1 - risk if is_crypto else price - risk * 2.5), 2)
             else:
                 tp1 = round(lower_target, 2) if lower_target <= price - risk * tgt_r else round(price - risk * 2.0, 2)
                 tp2 = round(min(tp1 - risk * 1.5, price - risk * 3.0), 2)
@@ -1311,7 +1378,12 @@ class FRVPLVNEngine:
         from position_sizer import PositionSizer
         sizing = PositionSizer().calculate(symbol=self.symbol, entry=price, sl=sl_price)
         curr_sym = sizing.get("currency", "₹")
-        qty_label = f"{sizing['lots']} BTC" if "BTC" in self.symbol.upper() else f"{sizing['lots']} Lots ({sizing['lots'] * sizing['lot_size']} Qty)"
+        if "BTC" in sym_up:
+            qty_label = f"{sizing['lots']} BTC"
+        elif "ETH" in sym_up:
+            qty_label = f"{sizing['lots']} ETH"
+        else:
+            qty_label = f"{sizing['lots']} Lots ({sizing['lots'] * sizing['lot_size']} Qty)"
 
         grade = f"A+ INSTITUTIONAL {rejection_side.replace('_', ' ')} SETUP"
         icon = "🎯"
@@ -1491,7 +1563,18 @@ def fetch_and_calibrate_smartapi(
         logger.warning(f"SmartAPI getCandleData error for {symbol}: {e}")
 
     sym_up = symbol.upper()
-    default_price = 7800.0 if "CRUDE" in sym_up else (64000.0 if "BANKNIFTY" in sym_up else 25800.0)
+    if "GOLD" in sym_up:
+        default_price = 126000.0
+    elif "SENSEX" in sym_up:
+        default_price = 85000.0
+    elif "FINNIFTY" in sym_up:
+        default_price = 29000.0
+    elif "CRUDE" in sym_up:
+        default_price = 7800.0
+    elif "BANKNIFTY" in sym_up:
+        default_price = 64000.0
+    else:
+        default_price = 25800.0
     return create_default_calibrated_engine(symbol=symbol, current_price=default_price, bin_size=bin_size)
 
 
@@ -1537,14 +1620,17 @@ def create_default_calibrated_engine(
 
 def fetch_and_calibrate_btc(
     symbol: str = "BTCUSDT",
-    bin_size: float = 150.0,
-    footprint_bin_size: float = 25.0,
+    bin_size: Optional[float] = None,
+    footprint_bin_size: Optional[float] = None,
 ) -> FRVPLVNEngine:
     """
-    Fetches 15-minute candles for BTCUSDT from zero-auth Binance CDN and
-    calibrates FRVP per Master Guide Page 6: Prev Day 03:30 AM -> Current Day 03:30 AM IST.
+    Fetches 15-minute candles for crypto pairs (BTCUSDT / ETHUSDT) from zero-auth Binance CDN
+    and calibrates FRVP per Master Guide Page 6: Prev Day 03:30 AM -> Current Day 03:30 AM IST.
     """
-    engine = FRVPLVNEngine(symbol=symbol, bin_size=bin_size, footprint_bin_size=footprint_bin_size)
+    specs = get_index_specs(symbol)
+    resolved_bin = bin_size if bin_size is not None else specs["profile_bin"]
+    resolved_fp_bin = footprint_bin_size if footprint_bin_size is not None else specs["footprint_bin"]
+    engine = FRVPLVNEngine(symbol=symbol, bin_size=resolved_bin, footprint_bin_size=resolved_fp_bin)
     try:
         from btc_client import fetch_btc_klines
         bars = fetch_btc_klines(interval="15m", days=3, symbol=symbol)
@@ -1565,6 +1651,7 @@ def fetch_and_calibrate_btc(
             )
             return engine
     except Exception as e:
-        logger.warning(f"BTC FRVP calibration error: {e}")
+        logger.warning(f"{symbol} FRVP calibration error: {e}")
 
-    return create_default_calibrated_engine(symbol=symbol, current_price=58700.0, bin_size=bin_size)
+    default_price = 1500.0 if "ETH" in symbol.upper() else 58700.0
+    return create_default_calibrated_engine(symbol=symbol, current_price=default_price, bin_size=resolved_bin)

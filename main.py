@@ -5,6 +5,7 @@ import threading
 import time
 import random
 from datetime import datetime, timedelta
+from typing import Optional
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import config
 from angel_client import AngelClientManager
@@ -24,7 +25,13 @@ from mtf_filter import MultiTimeframeFilter
 from position_sizer import PositionSizer
 from live_trade_tracker import LiveTradeTracker
 from tick_recorder import TickRecorder
-from frvp_lvn_engine import FRVPLVNEngine, fetch_and_calibrate_smartapi, fetch_and_calibrate_btc, create_default_calibrated_engine
+from frvp_lvn_engine import (
+    FRVPLVNEngine,
+    fetch_and_calibrate_smartapi,
+    fetch_and_calibrate_btc,
+    create_default_calibrated_engine,
+    get_index_specs,
+)
 
 _health_server_started = False
 
@@ -285,51 +292,61 @@ def run_angel_live(with_btc: bool = False):
     def _is_news_caution(_now: datetime) -> bool:
         return any(abs(ev.get("diff_minutes", 999)) <= 15 for ev in news_events)
 
-    # ── STEP 1: Auto-rollover Futures tokens (Nifty + MCX Crude Oil) ───────
+    # ── STEP 1: Auto-rollover Futures tokens (Nifty/BN/FINNIFTY/SENSEX/Crude/GoldM) ─
     resolved_tokens = update_config_tokens(smart_api=client.smart_api)
-    nifty_fut = resolved_tokens.get("NIFTY_FUT", {})
-    crude_fut = resolved_tokens.get("CRUDEOIL_FUT", {})
-    print(
-        f"[AUTO-ROLLOVER] Nifty Futures    → Token: {nifty_fut.get('token')} | "
-        f"Symbol: {nifty_fut.get('symbol')} | Expiry: {nifty_fut.get('expiry')}",
-        flush=True
-    )
-    print(
-        f"[AUTO-ROLLOVER] MCX Crude Oil   → Token: {crude_fut.get('token')} | "
-        f"Symbol: {crude_fut.get('symbol')} | Expiry: {crude_fut.get('expiry')}",
-        flush=True
-    )
+    angel_asset_specs = [
+        {"key": "NIFTY",     "tok_key": "NIFTY_FUT",     "exch": "NFO", "bin": 12.5,  "anchor": "09:21", "open_exch": "NSE", "window": config.EVALUATION_WINDOW_SECONDS},
+        {"key": "BANKNIFTY", "tok_key": "BANKNIFTY_FUT", "exch": "NFO", "bin": 25.0,  "anchor": "09:15", "open_exch": "NSE", "window": config.EVALUATION_WINDOW_SECONDS},
+        {"key": "FINNIFTY",  "tok_key": "FINNIFTY_FUT",  "exch": "NFO", "bin": 12.5,  "anchor": "09:15", "open_exch": "NSE", "window": config.EVALUATION_WINDOW_SECONDS},
+        {"key": "SENSEX",    "tok_key": "SENSEX_FUT",    "exch": "BFO", "bin": 32.5,  "anchor": "09:15", "open_exch": "BSE", "window": config.EVALUATION_WINDOW_SECONDS},
+        {"key": "CRUDEOIL",  "tok_key": "CRUDEOIL_FUT",  "exch": "MCX", "bin": 4.0,   "anchor": "09:15", "open_exch": "MCX", "window": 20},
+        {"key": "GOLD",      "tok_key": "GOLD_FUT",      "exch": "MCX", "bin": 250.0, "anchor": "09:15", "open_exch": "MCX", "window": 20},
+    ]
+    for spec in angel_asset_specs:
+        fut_info = resolved_tokens.get(spec["tok_key"], {})
+        print(
+            f"[AUTO-ROLLOVER] {spec['key']:10s} → Token: {fut_info.get('token')} | "
+            f"Symbol: {fut_info.get('symbol')} | Expiry: {fut_info.get('expiry')}",
+            flush=True
+        )
 
     notifier   = TelegramNotifier()
     sig_logger = SignalLogger()
-    nifty_vwap = VWAPTracker("NIFTY")
-    bn_vwap    = VWAPTracker("BANKNIFTY")
-    crude_vwap = VWAPTracker("CRUDEOIL")
     lead_lag   = LeadLagMonitor(divergence_threshold_pct=0.20)
-    iceberg_detector = IcebergAbsorptionDetector(
-        volume_threshold=config.WHALE_VOLUME_THRESHOLD,
-        price_tolerance_points=config.ABSORPTION_PRICE_POINTS,
-        window_seconds=config.EVALUATION_WINDOW_SECONDS
-    )
-    crude_iceberg = IcebergAbsorptionDetector(
-        volume_threshold=config.ASSET_CONFIGS["CRUDEOIL"]["whale_volume"],
-        price_tolerance_points=config.ASSET_CONFIGS["CRUDEOIL"]["absorption_points"],
-        window_seconds=20
-    )
+
+    vwaps = {spec["key"]: VWAPTracker(spec["key"]) for spec in angel_asset_specs}
+    icebergs = {}
+    for spec in angel_asset_specs:
+        key = spec["key"]
+        if key == "NIFTY":
+            w_vol = config.WHALE_VOLUME_THRESHOLD
+            a_pts = config.ABSORPTION_PRICE_POINTS
+        else:
+            w_vol = config.ASSET_CONFIGS[key]["whale_volume"]
+            a_pts = config.ASSET_CONFIGS[key]["absorption_points"]
+        icebergs[key] = IcebergAbsorptionDetector(
+            volume_threshold=w_vol,
+            price_tolerance_points=a_pts,
+            window_seconds=spec["window"],
+        )
 
     # Initial REST snapshot
-    data       = client.get_spot_and_futures()
-    n_spot0    = data.get(config.ANGEL_TOKENS["NIFTY_SPOT"]["token"], {})
-    bn_spot0   = data.get(config.ANGEL_TOKENS["BANKNIFTY_SPOT"]["token"], {})
-    nifty_fut0 = data.get(config.ANGEL_TOKENS["NIFTY_FUT"]["token"], {})
-    crude_fut0 = data.get(config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], {})
+    data = client.get_spot_and_futures()
+    print(f"\n[SNAPSHOT]", flush=True)
+    for spot_key in ("NIFTY_SPOT", "BANKNIFTY_SPOT", "FINNIFTY_SPOT", "SENSEX_SPOT"):
+        s_data = data.get(config.ANGEL_TOKENS[spot_key]["token"], {})
+        print(f"  {spot_key:15s}: LTP {s_data.get('ltp')} | Open: {s_data.get('open')} | Chg: {s_data.get('percent_change')}%", flush=True)
+    for spec in angel_asset_specs:
+        f_data = data.get(config.ANGEL_TOKENS[spec["tok_key"]]["token"], {})
+        print(
+            f"  {spec['tok_key']:15s}: LTP {f_data.get('ltp')} | "
+            f"Vol: {f_data.get('volume', 0):,} | OI: {f_data.get('oi', 0):,} | VWAP: {f_data.get('avg_price', 0):,}",
+            flush=True
+        )
+    print("", flush=True)
 
-    print(f"\n[SNAPSHOT]")
-    print(f"  NIFTY SPOT:    LTP {n_spot0.get('ltp')} | Open: {n_spot0.get('open')} | Chg: {n_spot0.get('percent_change')}%")
-    print(f"  BANKNIFTY:     LTP {bn_spot0.get('ltp')} | Open: {bn_spot0.get('open')} | Chg: {bn_spot0.get('percent_change')}%")
-    print(f"  NIFTY FUTURES: LTP {nifty_fut0.get('ltp')} | Vol: {nifty_fut0.get('volume', 0):,} | OI: {nifty_fut0.get('oi', 0):,}")
-    print(f"  CRUDE OIL FUT: LTP {crude_fut0.get('ltp')} | Vol: {crude_fut0.get('volume', 0):,} | OI: {crude_fut0.get('oi', 0):,} | VWAP: {crude_fut0.get('avg_price', 0):,}\n")
-
+    n_spot0 = data.get(config.ANGEL_TOKENS["NIFTY_SPOT"]["token"], {})
+    bn_spot0 = data.get(config.ANGEL_TOKENS["BANKNIFTY_SPOT"]["token"], {})
     if n_spot0.get("open", 0) > 0 and bn_spot0.get("open", 0) > 0:
         lead_lag.set_day_open(n_spot0["open"], bn_spot0["open"])
 
@@ -359,62 +376,44 @@ def run_angel_live(with_btc: bool = False):
                 if new_levels:
                     levels_ref.update(new_levels)
 
-    import threading
     _oc_thread = threading.Thread(target=_oc_sync_loop, daemon=True, name="OptionChainSync")
     _oc_thread.start()
 
-    # ── STEP 3: Multi-Timeframe (15M) Trend Filters (Nifty + Crude) ────────
-    mtf_filter = MultiTimeframeFilter(
-        smart_api=client.smart_api, symbol="NIFTY",
-        token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], exchange="NFO"
-    )
-    mtf_filter.start_background_tracker()
+    # ── STEP 3: Multi-Timeframe (15M) Trend Filters ────────────────────────
+    mtfs = {}
+    for spec in angel_asset_specs:
+        key = spec["key"]
+        mtf = MultiTimeframeFilter(
+            smart_api=client.smart_api,
+            symbol=key,
+            token=config.ANGEL_TOKENS[spec["tok_key"]]["token"],
+            exchange=spec["exch"],
+        )
+        mtf.start_background_tracker()
+        mtfs[key] = mtf
 
-    mtf_filter_crude = MultiTimeframeFilter(
-        smart_api=client.smart_api, symbol="CRUDEOIL",
-        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], exchange="MCX"
-    )
-    mtf_filter_crude.start_background_tracker()
-
-    mtf_filter_bn = MultiTimeframeFilter(
-        smart_api=client.smart_api, symbol="BANKNIFTY",
-        token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], exchange="NFO"
-    )
-    mtf_filter_bn.start_background_tracker()
-
-    bn_iceberg = IcebergAbsorptionDetector(
-        volume_threshold=config.ASSET_CONFIGS["BANKNIFTY"]["whale_volume"],
-        price_tolerance_points=config.ASSET_CONFIGS["BANKNIFTY"]["absorption_points"],
-        window_seconds=config.EVALUATION_WINDOW_SECONDS,
-    )
     tick_recorder = TickRecorder()
 
     # ── STEP 4: Calibrate FRVP & LVN Engines on Real Futures Volume ────────
-    print("\n[FRVP] Calibrating Fixed Range Volume Profiles (NIFTY->09:21 | BANKNIFTY/CRUDE->09:15)...", flush=True)
-    frvp_engine_nifty = fetch_and_calibrate_smartapi(
-        smart_api=client.smart_api, symbol="NIFTY", exchange="NFO",
-        token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5, anchor_time="09:21"
-    )
-    frvp_engine_bn = fetch_and_calibrate_smartapi(
-        smart_api=client.smart_api, symbol="BANKNIFTY", exchange="NFO",
-        token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0, anchor_time="09:15"
-    )
-    frvp_engine_crude = fetch_and_calibrate_smartapi(
-        smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
-        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0, anchor_time="09:15"
-    )
-    print(frvp_engine_nifty.format_calibration_report(), flush=True)
-    print(frvp_engine_bn.format_calibration_report(), flush=True)
-    print(frvp_engine_crude.format_calibration_report(), flush=True)
-    notifier.send_alert("VOLUME PROFILE BENCHMARK (NIFTY)", frvp_engine_nifty.format_calibration_report())
-    notifier.send_alert("VOLUME PROFILE BENCHMARK (BANKNIFTY)", frvp_engine_bn.format_calibration_report())
-    notifier.send_alert("VOLUME PROFILE BENCHMARK (CRUDE)", frvp_engine_crude.format_calibration_report())
+    print("\n[FRVP] Calibrating Fixed Range Volume Profiles (NIFTY->09:21 | Others->09:15)...", flush=True)
+    frvps = {}
+    for spec in angel_asset_specs:
+        key = spec["key"]
+        eng = fetch_and_calibrate_smartapi(
+            smart_api=client.smart_api,
+            symbol=key,
+            exchange=spec["exch"],
+            token=config.ANGEL_TOKENS[spec["tok_key"]]["token"],
+            bin_size=spec["bin"],
+            anchor_time=spec["anchor"],
+        )
+        frvps[key] = eng
+        print(eng.format_calibration_report(), flush=True)
+        notifier.send_alert(f"VOLUME PROFILE BENCHMARK ({key})", eng.format_calibration_report())
 
-    # Background auto-recalibration: NIFTY 09:21 IST | BANKNIFTY & CRUDEOIL 09:15 IST
+    # Background auto-recalibration: NIFTY 09:21 IST | All other Angel Futures 09:15 IST
     def _frvp_recal_loop():
-        last_nifty_date = None
-        last_bn_date = None
-        last_crude_date = None
+        last_recal_date = {spec["key"]: None for spec in angel_asset_specs}
         while True:
             time.sleep(20)
             now_ist = MarketHours.now_ist()
@@ -422,58 +421,53 @@ def run_angel_live(with_btc: bool = False):
                 continue
             today = now_ist.date()
             hhmm = now_ist.hour * 100 + now_ist.minute
-            if hhmm >= 915 and last_bn_date != today and MarketHours.is_market_open(now_ist, exchange="NSE"):
-                fresh_bn = fetch_and_calibrate_smartapi(
-                    smart_api=client.smart_api, symbol="BANKNIFTY", exchange="NFO",
-                    token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0, anchor_time="09:15"
-                )
-                if fresh_bn.profile:
-                    frvp_engine_bn.profile = fresh_bn.profile
-                    frvp_engine_bn.active_lvns = fresh_bn.active_lvns
-                    frvp_engine_bn._flip_counts.clear()
-                    notifier.send_alert("FRVP AUTO-RECALIBRATED (BANKNIFTY 09:15)", frvp_engine_bn.format_calibration_report())
-                last_bn_date = today
-            if hhmm >= 921 and last_nifty_date != today and MarketHours.is_market_open(now_ist, exchange="NSE"):
-                fresh = fetch_and_calibrate_smartapi(
-                    smart_api=client.smart_api, symbol="NIFTY", exchange="NFO",
-                    token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5, anchor_time="09:21"
-                )
-                if fresh.profile:
-                    frvp_engine_nifty.profile = fresh.profile
-                    frvp_engine_nifty.active_lvns = fresh.active_lvns
-                    frvp_engine_nifty._flip_counts.clear()
-                    notifier.send_alert("FRVP AUTO-RECALIBRATED (NIFTY 09:21)", frvp_engine_nifty.format_calibration_report())
-                last_nifty_date = today
-            if hhmm >= 915 and last_crude_date != today:
-                fresh_c = fetch_and_calibrate_smartapi(
-                    smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
-                    token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0, anchor_time="09:15"
-                )
-                if fresh_c.profile:
-                    frvp_engine_crude.profile = fresh_c.profile
-                    frvp_engine_crude.active_lvns = fresh_c.active_lvns
-                    frvp_engine_crude._flip_counts.clear()
-                    last_crude_date = today
-                    notifier.send_alert("FRVP AUTO-RECALIBRATED (CRUDE 09:15)", frvp_engine_crude.format_calibration_report())
+            for spec in angel_asset_specs:
+                key = spec["key"]
+                anchor_hhmm = int(spec["anchor"].replace(":", ""))
+                if (
+                    hhmm >= anchor_hhmm
+                    and last_recal_date[key] != today
+                    and MarketHours.is_market_open(now_ist, exchange=spec["open_exch"])
+                ):
+                    fresh = fetch_and_calibrate_smartapi(
+                        smart_api=client.smart_api,
+                        symbol=key,
+                        exchange=spec["exch"],
+                        token=config.ANGEL_TOKENS[spec["tok_key"]]["token"],
+                        bin_size=spec["bin"],
+                        anchor_time=spec["anchor"],
+                    )
+                    if fresh.profile:
+                        frvps[key].profile = fresh.profile
+                        frvps[key].active_lvns = fresh.active_lvns
+                        frvps[key]._flip_counts.clear()
+                        notifier.send_alert(
+                            f"FRVP AUTO-RECALIBRATED ({key} {spec['anchor']})",
+                            frvps[key].format_calibration_report(),
+                        )
+                    last_recal_date[key] = today
 
     threading.Thread(target=_frvp_recal_loop, daemon=True, name="FRVPRecalSync").start()
 
-    # ── STEP 5: Market Hours Check (NSE & MCX) ─────────────────────────────
+    # ── STEP 5: Market Hours Check (NSE, BSE & MCX) ────────────────────────
     nse_phase = MarketHours.session_phase(exchange="NSE")
+    bse_phase = MarketHours.session_phase(exchange="BSE")
     mcx_phase = MarketHours.session_phase(exchange="MCX")
     nse_open  = MarketHours.is_market_open(exchange="NSE")
+    bse_open  = MarketHours.is_market_open(exchange="BSE")
     mcx_open  = MarketHours.is_market_open(exchange="MCX")
 
     print(f"[MARKET STATUS] Current IST: {MarketHours.now_ist().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print(f"  • NSE (Equity / F&O): {nse_phase} ({'OPEN' if nse_open else 'CLOSED'})", flush=True)
+    print(f"  • BSE (Sensex BFO)  : {bse_phase} ({'OPEN' if bse_open else 'CLOSED'})", flush=True)
     print(f"  • MCX (Commodities) : {mcx_phase} ({'OPEN' if mcx_open else 'CLOSED'})\n", flush=True)
 
     # ── STEP 6: WebSocket real-time feed ───────────────────────────────────
     state_ref = {}
     callbacks = build_callbacks(
-        vwap_tracker_nifty=nifty_vwap,
-        vwap_tracker_bn=bn_vwap,
-        iceberg_detector=iceberg_detector,
+        vwap_tracker_nifty=vwaps["NIFTY"],
+        vwap_tracker_bn=vwaps["BANKNIFTY"],
+        iceberg_detector=icebergs["NIFTY"],
         lead_lag_monitor=lead_lag,
         confluence_engine_cls=ConfluenceEngine,
         oi_analyzer_cls=OIAnalyzer,
@@ -481,17 +475,29 @@ def run_angel_live(with_btc: bool = False):
         logger_obj=sig_logger,
         levels_ref=levels_ref,
         state_ref=state_ref,
-        mtf_filter=mtf_filter,
-        vwap_tracker_crude=crude_vwap,
-        iceberg_detector_crude=crude_iceberg,
-        frvp_engine_nifty=frvp_engine_nifty,
-        frvp_engine_crude=frvp_engine_crude,
-        mtf_filter_crude=mtf_filter_crude,
+        mtf_filter=mtfs["NIFTY"],
+        vwap_tracker_crude=vwaps["CRUDEOIL"],
+        iceberg_detector_crude=icebergs["CRUDEOIL"],
+        frvp_engine_nifty=frvps["NIFTY"],
+        frvp_engine_crude=frvps["CRUDEOIL"],
+        mtf_filter_crude=mtfs["CRUDEOIL"],
         news_caution_fn=_is_news_caution,
-        frvp_engine_bn=frvp_engine_bn,
-        mtf_filter_bn=mtf_filter_bn,
-        iceberg_detector_bn=bn_iceberg,
+        frvp_engine_bn=frvps["BANKNIFTY"],
+        mtf_filter_bn=mtfs["BANKNIFTY"],
+        iceberg_detector_bn=icebergs["BANKNIFTY"],
         tick_recorder=tick_recorder,
+        frvp_engine_fin=frvps["FINNIFTY"],
+        mtf_filter_fin=mtfs["FINNIFTY"],
+        iceberg_detector_fin=icebergs["FINNIFTY"],
+        vwap_tracker_fin=vwaps["FINNIFTY"],
+        frvp_engine_sensex=frvps["SENSEX"],
+        mtf_filter_sensex=mtfs["SENSEX"],
+        iceberg_detector_sensex=icebergs["SENSEX"],
+        vwap_tracker_sensex=vwaps["SENSEX"],
+        frvp_engine_gold=frvps["GOLD"],
+        mtf_filter_gold=mtfs["GOLD"],
+        iceberg_detector_gold=icebergs["GOLD"],
+        vwap_tracker_gold=vwaps["GOLD"],
     )
     feed = WebSocketFeed(angel_client=client, callbacks=callbacks)
 
@@ -499,13 +505,13 @@ def run_angel_live(with_btc: bool = False):
     notifier.send_alert("SYSTEM", (
         f"🚀 Trading Engine LIVE (Multi-Asset)\n"
         f"Mode: WebSocket (Tick-by-Tick Feed)\n"
-        f"NSE Session: {nse_phase} | MCX Session: {mcx_phase}\n"
-        f"Crude Oil FUT: {crude_fut.get('symbol')} (MCX)\n"
-        f"Nifty FUT: {nifty_fut.get('symbol')} (NFO)\n"
-        f"Live Ticks Streaming Active!"
+        f"NSE/BSE: {nse_phase} | MCX: {mcx_phase}\n"
+        f"Angel Feeds: NIFTY, BANKNIFTY, FINNIFTY, SENSEX, CRUDEOIL, GOLDM\n"
+        + ("Crypto Feeds: BTCUSDT, ETHUSDT (Binance 24/7)\n" if with_btc else "")
+        + "Live Ticks Streaming Active!"
     ))
 
-    btc_feed = start_btc_stream_worker(notifier, sig_logger, tick_recorder=tick_recorder) if with_btc else None
+    crypto_feeds = start_crypto_streams(notifier, sig_logger, tick_recorder=tick_recorder) if with_btc else []
 
     try:
         feed.start()
@@ -515,58 +521,72 @@ def run_angel_live(with_btc: bool = False):
     except KeyboardInterrupt:
         print("\n[INFO] Stopping…", flush=True)
         feed.stop()
-        if btc_feed:
-            btc_feed.stop()
+        for cf in crypto_feeds:
+            cf.stop()
         tick_recorder.flush()
         print("[INFO] WebSocket feed stopped. Goodbye.", flush=True)
 
 
-def start_btc_stream_worker(notifier, sig_logger, tick_recorder=None):
-    """Starts 24/7 zero-auth Binance BTCUSDT WebSocket L2 + FRVP engine in a background thread."""
+def start_crypto_stream_worker(
+    notifier,
+    sig_logger,
+    tick_recorder=None,
+    symbol: str = "BTCUSDT",
+    bin_size: Optional[float] = None,
+    fp_bin: Optional[float] = None,
+    min_wall_qty: Optional[float] = None,
+):
+    """Starts a 24/7 zero-auth Binance WebSocket L2 + FRVP engine for a crypto symbol (BTCUSDT/ETHUSDT)."""
     from btc_client import BTCWebSocketFeed
     from dom_analyzer import DOMOrderBookAnalyzer
 
-    btc_frvp = fetch_and_calibrate_btc(symbol="BTCUSDT", bin_size=150.0, footprint_bin_size=25.0)
-    btc_dom = DOMOrderBookAnalyzer(symbol="BTCUSDT", min_wall_qty=2.0)
-    btc_vwap = VWAPTracker("BTCUSDT")
-    btc_iceberg = IcebergAbsorptionDetector(
-        volume_threshold=config.ASSET_CONFIGS["BTCUSDT"]["whale_volume"],
-        price_tolerance_points=config.ASSET_CONFIGS["BTCUSDT"]["absorption_points"],
+    sym_up = symbol.upper()
+    specs = get_index_specs(sym_up)
+    resolved_bin = bin_size if bin_size is not None else specs["profile_bin"]
+    resolved_fp_bin = fp_bin if fp_bin is not None else specs["footprint_bin"]
+    resolved_wall = min_wall_qty if min_wall_qty is not None else (10.0 if "ETH" in sym_up else 2.0)
+
+    crypto_frvp = fetch_and_calibrate_btc(symbol=sym_up, bin_size=resolved_bin, footprint_bin_size=resolved_fp_bin)
+    crypto_dom = DOMOrderBookAnalyzer(symbol=sym_up, min_wall_qty=resolved_wall)
+    crypto_vwap = VWAPTracker(sym_up)
+    asset_cfg = config.ASSET_CONFIGS.get(sym_up, config.ASSET_CONFIGS["BTCUSDT"])
+    crypto_iceberg = IcebergAbsorptionDetector(
+        volume_threshold=asset_cfg["whale_volume"],
+        price_tolerance_points=asset_cfg["absorption_points"],
         window_seconds=20,
     )
-    print(btc_frvp.format_calibration_report(), flush=True)
-    notifier.send_alert("VOLUME PROFILE BENCHMARK (BTCUSDT)", btc_frvp.format_calibration_report())
+    print(crypto_frvp.format_calibration_report(), flush=True)
+    notifier.send_alert(f"VOLUME PROFILE BENCHMARK ({sym_up})", crypto_frvp.format_calibration_report())
 
-    btc_state = {"count": 0, "last_whale": None, "last_recal_day": None}
-    btc_tracker = LiveTradeTracker()
+    c_state = {"count": 0, "last_whale": None, "last_recal_day": None}
+    c_tracker = LiveTradeTracker()
+    short_label = sym_up.replace("USDT", "")
 
-    def _btc_recal_loop():
-        import threading as _th
+    def _crypto_recal_loop():
         while True:
             time.sleep(30)
             now_ist = MarketHours.now_ist()
             crypto_day = (now_ist - timedelta(hours=3, minutes=30)).date()
             hhmm = now_ist.hour * 100 + now_ist.minute
-            if hhmm >= 330 and btc_state["last_recal_day"] != crypto_day:
-                fresh_b = fetch_and_calibrate_btc(symbol="BTCUSDT", bin_size=150.0, footprint_bin_size=25.0)
-                if fresh_b.profile:
-                    btc_frvp.profile = fresh_b.profile
-                    btc_frvp.active_lvns = fresh_b.active_lvns
-                    btc_frvp._flip_counts.clear()
-                    btc_state["last_recal_day"] = crypto_day
-                    notifier.send_alert("FRVP AUTO-RECALIBRATED (BTC 03:30)", btc_frvp.format_calibration_report())
+            if hhmm >= 330 and c_state["last_recal_day"] != crypto_day:
+                fresh_c = fetch_and_calibrate_btc(symbol=sym_up, bin_size=resolved_bin, footprint_bin_size=resolved_fp_bin)
+                if fresh_c.profile:
+                    crypto_frvp.profile = fresh_c.profile
+                    crypto_frvp.active_lvns = fresh_c.active_lvns
+                    crypto_frvp._flip_counts.clear()
+                    c_state["last_recal_day"] = crypto_day
+                    notifier.send_alert(f"FRVP AUTO-RECALIBRATED ({short_label} 03:30)", crypto_frvp.format_calibration_report())
 
-    import threading
-    threading.Thread(target=_btc_recal_loop, daemon=True, name="BTCRecalSync").start()
+    threading.Thread(target=_crypto_recal_loop, daemon=True, name=f"{short_label}RecalSync").start()
 
-    def on_btc_trade(tick: dict):
+    def on_crypto_trade(tick: dict):
         ltp = tick["ltp"]
         vol = tick["volume"]
         now = tick["timestamp"]
         if ltp <= 0:
             return
-        btc_vwap.update(now, ltp, max(1, int(vol * 100)))
-        dom_state = btc_dom.analyze(
+        crypto_vwap.update(now, ltp, max(1, int(vol * 100)))
+        dom_state = crypto_dom.analyze(
             timestamp=now, ltp=ltp, inc_vol=vol,
             best_5_buy=tick.get("best_5_buy"), best_5_sell=tick.get("best_5_sell"),
             total_buy_qty=tick.get("total_buy_qty", 0), total_sell_qty=tick.get("total_sell_qty", 0),
@@ -574,71 +594,94 @@ def start_btc_stream_worker(notifier, sig_logger, tick_recorder=None):
         side = tick.get("side") or dom_state["side"]
 
         if tick_recorder and vol > 0:
-            tick_recorder.record("BTCUSDT", now, ltp, vol, side, dom_imbalance=dom_state.get("dom_imbalance_ratio", 1.0))
+            tick_recorder.record(sym_up, now, ltp, vol, side, dom_imbalance=dom_state.get("dom_imbalance_ratio", 1.0))
 
-        btc_tracker.on_tick(
-            symbol="BTCUSDT", price=ltp, timestamp=now,
+        c_tracker.on_tick(
+            symbol=sym_up, price=ltp, timestamp=now,
             inc_vol=vol, side=side, notifier=notifier,
         )
 
-        resolved = btc_iceberg.on_tick(
+        resolved = crypto_iceberg.on_tick(
             timestamp=now, price=ltp, incremental_volume=vol,
-            side=side, cum_delta=btc_frvp.footprint_aggregator.cum_delta,
-            symbol="BINANCE:BTCUSDT",
+            side=side, cum_delta=crypto_frvp.footprint_aggregator.cum_delta,
+            symbol=f"BINANCE:{sym_up}",
         )
         for a in resolved:
-            btc_state["last_whale"] = a
-            notifier.send_alert("BTC WHALE ABSORPTION", a["formatted_message"])
+            c_state["last_whale"] = a
+            notifier.send_alert(f"{short_label} WHALE ABSORPTION", a["formatted_message"])
 
-        sliced_btc = btc_iceberg.check_sliced_order(symbol="BINANCE:BTCUSDT")
-        if sliced_btc:
-            notifier.send_alert("BTC SLICED ICEBERG ORDER", sliced_btc["formatted_message"])
+        sliced_c = crypto_iceberg.check_sliced_order(symbol=f"BINANCE:{sym_up}")
+        if sliced_c:
+            notifier.send_alert(f"{short_label} SLICED ICEBERG ORDER", sliced_c["formatted_message"])
 
-        sig = btc_frvp.on_tick(
+        sig = crypto_frvp.on_tick(
             timestamp=now, price=ltp, volume=vol, side=side,
-            whale_alert=btc_state.get("last_whale"), dom_state=dom_state,
+            whale_alert=c_state.get("last_whale"), dom_state=dom_state,
         )
         if sig:
-            notifier.send_alert("A+ INSTITUTIONAL LVN SETUP (BTCUSDT)", sig["formatted_message"])
-            btc_tracker.register_signal(sig, timestamp=now)
+            notifier.send_alert(f"A+ INSTITUTIONAL LVN SETUP ({sym_up})", sig["formatted_message"])
+            c_tracker.register_signal(sig, timestamp=now)
             sig_logger.log_trade(
                 symbol=sig["symbol"], direction=sig["direction"],
                 setup_type=sig["grade"], score=sig["score"],
                 entry=sig["entry"], sl=sig["stop_loss"],
                 t1=sig["target_1"], t2=sig["target_2"], rr=sig["risk_reward"],
             )
-            btc_state["last_whale"] = None
+            c_state["last_whale"] = None
 
-        btc_state["count"] += 1
-        if btc_state["count"] % 40 == 1:
+        c_state["count"] += 1
+        if c_state["count"] % 40 == 1:
             print(
-                f"[{now.strftime('%H:%M:%S')}] [BTCUSDT] LTP: ${ltp:,.2f} | "
-                f"Side: {side} | DOM: {dom_state['dom_bias']} | State: {btc_frvp.current_state}",
+                f"[{now.strftime('%H:%M:%S')}] [{sym_up}] LTP: ${ltp:,.2f} | "
+                f"Side: {side} | DOM: {dom_state['dom_bias']} | State: {crypto_frvp.current_state}",
                 flush=True
             )
 
-    btc_feed = BTCWebSocketFeed(on_trade_cb=on_btc_trade, symbol="btcusdt")
-    btc_feed.start()
-    return btc_feed
+    crypto_feed = BTCWebSocketFeed(on_trade_cb=on_crypto_trade, symbol=sym_up.lower())
+    crypto_feed.start()
+    return crypto_feed
+
+
+def start_btc_stream_worker(notifier, sig_logger, tick_recorder=None):
+    """Backward-compatible wrapper starting BTCUSDT stream worker."""
+    return start_crypto_stream_worker(
+        notifier, sig_logger, tick_recorder=tick_recorder,
+        symbol="BTCUSDT", bin_size=150.0, fp_bin=25.0, min_wall_qty=2.0,
+    )
+
+
+def start_crypto_streams(notifier, sig_logger, tick_recorder=None) -> list:
+    """Starts 24/7 Binance live streams for BTCUSDT and ETHUSDT."""
+    return [
+        start_crypto_stream_worker(
+            notifier, sig_logger, tick_recorder=tick_recorder,
+            symbol="BTCUSDT", bin_size=150.0, fp_bin=25.0, min_wall_qty=2.0,
+        ),
+        start_crypto_stream_worker(
+            notifier, sig_logger, tick_recorder=tick_recorder,
+            symbol="ETHUSDT", bin_size=6.0, fp_bin=1.5, min_wall_qty=10.0,
+        ),
+    ]
 
 
 def run_btc_live():
-    """Standalone 24/7 BTCUSDT live orderflow engine (Zero broker API keys required)."""
+    """Standalone 24/7 BTCUSDT & ETHUSDT live orderflow engine (Zero broker API keys required)."""
     _start_health_server()
     print("\n" + "="*65, flush=True)
-    print("   CONNECTING TO 24/7 BTCUSDT LIVE ORDERFLOW (BINANCE PUBLIC)", flush=True)
+    print("   CONNECTING TO 24/7 BTC & ETH LIVE ORDERFLOW (BINANCE PUBLIC)", flush=True)
     print("="*65 + "\n", flush=True)
     notifier = TelegramNotifier()
     sig_logger = SignalLogger()
     tick_recorder = TickRecorder()
-    btc_feed = start_btc_stream_worker(notifier, sig_logger, tick_recorder=tick_recorder)
-    notifier.send_alert("SYSTEM", "🚀 BTCUSDT 24/7 Live Orderflow Engine ACTIVE (L2 DOM + FRVP + Taker Delta)")
+    crypto_feeds = start_crypto_streams(notifier, sig_logger, tick_recorder=tick_recorder)
+    notifier.send_alert("SYSTEM", "🚀 BTCUSDT & ETHUSDT 24/7 Live Orderflow Engine ACTIVE (L2 DOM + FRVP + Taker Delta)")
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("\n[INFO] Stopping BTC feed…", flush=True)
-        btc_feed.stop()
+        print("\n[INFO] Stopping crypto feeds…", flush=True)
+        for cf in crypto_feeds:
+            cf.stop()
         tick_recorder.flush()
 
 
@@ -648,8 +691,8 @@ if __name__ == "__main__":
     parser.add_argument("--backtest",  action="store_true", help="Run backtester on signals_history.csv")
     parser.add_argument("--last",      type=int, default=None, help="(backtest) Only last N signals")
     parser.add_argument("--show-trades", action="store_true",  help="(backtest) Verbose per-trade output")
-    parser.add_argument("--broker",    choices=["angel", "binance", "dhan"], default="angel", help="Broker/Feed (angel, binance for 24/7 BTC, dhan)")
-    parser.add_argument("--with-btc",  action="store_true", help="Run 24/7 BTCUSDT stream alongside Angel One")
+    parser.add_argument("--broker",    choices=["angel", "binance", "dhan"], default="angel", help="Broker/Feed (angel, binance for 24/7 BTC/ETH, dhan)")
+    parser.add_argument("--with-btc",  action="store_true", help="Run 24/7 BTCUSDT & ETHUSDT streams alongside Angel One")
     args = parser.parse_args()
 
     if args.backtest:

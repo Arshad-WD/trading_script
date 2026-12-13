@@ -400,6 +400,76 @@ def _fetch_smartapi_candles_chunked(
     return [dedup[k] for k in sorted(dedup.keys())]
 
 
+ASSET_BT_SPECS = {
+    "NIFTY": {
+        "kind": "angel", "cache_key": "NIFTY_FUT", "exchange": "NFO", "default_token": "58875",
+        "bin_size": 12.5, "fp_bin": None, "min_imb": None, "lot_size": 25,
+        "anchor_time": "09:21", "eod_hhmm": 1435, "chop_guard": True,
+        "min_cpos": 0.65, "vwap_align": False, "include_va_shelves": False,
+        "slippage_pts_rt": 2.0, "stt_rate": 0.0002,
+    },
+    "BANKNIFTY": {
+        "kind": "angel", "cache_key": "BANKNIFTY_FUT", "exchange": "NFO", "default_token": "58872",
+        "bin_size": 25.0, "fp_bin": None, "min_imb": None, "lot_size": 15,
+        "anchor_time": "09:15", "eod_hhmm": 1435, "chop_guard": True,
+        "min_cpos": 0.55, "vwap_align": True, "include_va_shelves": True,
+        "slippage_pts_rt": 4.0, "stt_rate": 0.0002,
+    },
+    "FINNIFTY": {
+        "kind": "angel", "cache_key": "FINNIFTY_FUT", "exchange": "NFO", "default_token": "58873",
+        "bin_size": 12.5, "fp_bin": 2.5, "min_imb": 1.0, "lot_size": 60,
+        "anchor_time": "09:15", "eod_hhmm": 1435, "chop_guard": True,
+        "min_cpos": 0.55, "vwap_align": False, "include_va_shelves": True,
+        "slippage_pts_rt": 2.0, "stt_rate": 0.0002,
+    },
+    "SENSEX": {
+        "kind": "angel", "cache_key": "SENSEX_FUT", "exchange": "BFO", "default_token": "1145756",
+        "bin_size": 32.5, "fp_bin": 6.5, "min_imb": 2.0, "lot_size": 20,
+        "anchor_time": "09:15", "eod_hhmm": 1435, "chop_guard": True,
+        "min_cpos": 0.55, "vwap_align": True, "include_va_shelves": True,
+        "slippage_pts_rt": 5.0, "stt_rate": 0.0002,
+    },
+    "CRUDEOIL": {
+        "kind": "angel", "cache_key": "CRUDEOIL_FUT", "exchange": "MCX", "default_token": "576264",
+        "bin_size": 4.0, "fp_bin": None, "min_imb": None, "lot_size": 100,
+        "anchor_time": "09:15", "eod_hhmm": 2245, "chop_guard": False,
+        "min_cpos": 0.65, "vwap_align": False, "include_va_shelves": True,
+        "slippage_pts_rt": 1.0, "stt_rate": 0.0001,
+    },
+    "GOLD": {
+        "kind": "angel", "cache_key": "GOLD_FUT", "exchange": "MCX", "default_token": "578779",
+        "bin_size": 250.0, "fp_bin": 60.0, "min_imb": 10.0, "lot_size": 10,
+        "anchor_time": "09:15", "eod_hhmm": 2245, "chop_guard": False,
+        "min_cpos": 0.65, "vwap_align": False, "include_va_shelves": True,
+        "slippage_pts_rt": 5.0, "stt_rate": 0.0001,
+    },
+    "BTC": {
+        "kind": "crypto", "binance_symbol": "BTCUSDT", "unit_label": "1 BTC",
+        "bin_size": 150.0, "fp_bin": None, "min_imb": None, "lot_size": 1,
+        "anchor_time": "03:30", "min_cpos": 0.55, "vwap_align": False,
+        "include_va_shelves": True, "fee_rate": 0.0008,
+    },
+    "ETH": {
+        "kind": "crypto", "binance_symbol": "ETHUSDT", "unit_label": "1 ETH",
+        "bin_size": 6.0, "fp_bin": 1.5, "min_imb": 5.0, "lot_size": 1,
+        "anchor_time": "03:30", "min_cpos": 0.55, "vwap_align": False,
+        "include_va_shelves": True, "fee_rate": 0.0008,
+    },
+}
+ALL_BT_SYMBOLS = ("NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX", "CRUDEOIL", "GOLD", "BTC", "ETH")
+
+
+def _resolve_bt_targets(symbol: str) -> list:
+    sym_up = symbol.upper()
+    if sym_up == "ALL":
+        return list(ALL_BT_SYMBOLS)
+    if sym_up in ("BTCUSDT", "ETHUSDT"):
+        sym_up = sym_up.replace("USDT", "")
+    elif sym_up == "GOLDM":
+        sym_up = "GOLD"
+    return [sym_up]
+
+
 def run_frvp_historical_backtest(
     symbol: str = "ALL",
     days: int = 28,
@@ -411,14 +481,13 @@ def run_frvp_historical_backtest(
 ):
     """
     Executes a multi-session institutional backtest of the Fixed Range Volume Profile (FRVP)
-    and Low Volume Node (LVN) Playbook on real historical candles across:
-      - NIFTY Futures (NFO 3-min candles, Bin 12.5 pts, Default Anchor: 09:21)
-      - BANKNIFTY Futures (NFO 3-min candles, Bin 25.0 pts, Default Anchor: 09:15)
-      - CRUDEOIL Futures (MCX 3-min candles, Bin 4.0 pts, Anchor: 09:15, Active: >=11:00)
-      - BTCUSDT (Binance 15-min candles + Exact Taker Delta, 03:30->03:30 IST anchor, Bin $150)
+    and Low Volume Node (LVN) Playbook on real historical candles across all 8 assets:
+      - NIFTY, BANKNIFTY, FINNIFTY (NFO 3m), SENSEX (BFO 3m)
+      - CRUDEOIL, GOLD/GOLDM (MCX 3m)
+      - BTC, ETH (Binance 15m + Exact Taker Delta, 03:30->03:30 IST anchor)
 
     Anchor Modes:
-      - 'auto'  (Per-asset validated standard: NIFTY 09:21, BANKNIFTY 09:15)
+      - 'auto'  (Per-asset validated standard: NIFTY 09:21, all other NSE/BSE/MCX 09:15)
       - '09:21' (Satyam Sharma Playbook Standard: Prev Session -> 09:21 AM opening discovery)
       - '09:15' (TradingView soumen999 Standard: Prev 09:15 AM -> Current 09:15 AM)
     """
@@ -426,8 +495,10 @@ def run_frvp_historical_backtest(
     import config
     from frvp_lvn_engine import FixedRangeVolumeProfile, LVNZone, synthesize_candle_footprint
 
-    targets = ["NIFTY", "BANKNIFTY", "CRUDEOIL", "BTC"] if symbol.upper() == "ALL" else [symbol.upper()]
-    need_angel = (preloaded_data is None) and any(t in ("NIFTY", "BANKNIFTY", "CRUDEOIL") for t in targets)
+    targets = _resolve_bt_targets(symbol)
+    need_angel = (preloaded_data is None) and any(
+        ASSET_BT_SPECS.get(t, {}).get("kind") == "angel" for t in targets
+    )
 
     smart = None
     if need_angel:
@@ -439,79 +510,78 @@ def run_frvp_historical_backtest(
             auth_resp = smart.generateSession(config.ANGEL_CLIENT_CODE, config.ANGEL_PIN, totp)
             if not auth_resp.get("status"):
                 print(f"❌ Angel One authentication failed: {auth_resp.get('message')}")
-                if "BTC" not in targets:
+                targets = [t for t in targets if ASSET_BT_SPECS.get(t, {}).get("kind") == "crypto"]
+                if not targets:
                     return {} if return_stats else None
-                targets = [t for t in targets if t == "BTC"]
         except Exception as e:
             print(f"❌ Angel One connection error: {e}")
-            if "BTC" not in targets:
+            targets = [t for t in targets if ASSET_BT_SPECS.get(t, {}).get("kind") == "crypto"]
+            if not targets:
                 return {} if return_stats else None
-            targets = [t for t in targets if t == "BTC"]
 
-    with open(Path(__file__).parent / "instruments_cache.json") as f:
-        cache = json.load(f)
+    cache_path = Path(__file__).parent / "instruments_cache.json"
+    cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
 
     summary_by_symbol = {}
 
     for sym in targets:
+        spec = ASSET_BT_SPECS.get(sym)
+        if not spec:
+            print(f"Unknown symbol '{sym}' — skipping.")
+            continue
+
         print("\n" + "="*70)
         print(f"   🏆 INSTITUTIONAL FRVP & LVN HISTORICAL BACKTEST: {sym} ({days}d)")
         print("="*70)
 
         now = datetime.now()
         from_dt = now - timedelta(days=days)
-        is_btc = (sym == "BTC")
+        is_crypto = (spec["kind"] == "crypto")
+        bin_size = spec["bin_size"]
+        fp_bin = spec["fp_bin"]
+        min_imb = spec["min_imb"]
+        lot_size = spec["lot_size"]
+        min_cpos = spec["min_cpos"]
 
-        if is_btc:
+        if is_crypto:
             from btc_client import fetch_btc_klines
-            bin_size = 150.0
-            lot_size = 1
-            cutoff_time_str = "03:30"
+            binance_sym = spec["binance_symbol"]
+            cutoff_time_str = spec["anchor_time"]
             trade_start_hhmm = 0
             eod_cutoff_hhmm = 2359
             btc_days = max(days, 21)
             if preloaded_data is not None:
-                if "BTC" not in preloaded_data:
-                    print("BTC preload unavailable — skipping BTC.")
+                if sym not in preloaded_data:
+                    print(f"{sym} preload unavailable — skipping {sym}.")
                     continue
                 win_start = now - timedelta(days=btc_days + 2)
-                btc_bars = [b for b in preloaded_data["BTC"] if b["dt"] >= win_start]
+                btc_bars = [b for b in preloaded_data[sym] if b["dt"] >= win_start]
             else:
-                print(f"Fetching {sym}USDT 15-min candles + Exact Exchange Taker Delta (past {btc_days} days)...")
-                btc_bars = fetch_btc_klines("15m", days=btc_days, symbol="BTCUSDT")
+                print(f"Fetching {binance_sym} 15-min candles + Exact Exchange Taker Delta (past {btc_days} days)...")
+                btc_bars = fetch_btc_klines("15m", days=btc_days, symbol=binance_sym)
             if not btc_bars:
-                print("No BTC candle data returned.")
+                print(f"No {binance_sym} candle data returned.")
                 continue
-            print(f"Loaded {len(btc_bars)} BTCUSDT 15m candles (Profile Bin: ${bin_size:.0f}).")
+            print(f"Loaded {len(btc_bars)} {binance_sym} 15m candles (Profile Bin: ${bin_size:g}).")
             daily_candles = {}
             for b in btc_bars:
                 crypto_day = (b["dt"] - timedelta(hours=3, minutes=30)).date()
                 daily_candles.setdefault(crypto_day, []).append(b)
         else:
-            if sym == "NIFTY":
-                token = cache.get("NIFTY_FUT", {}).get("token", "58875")
-                exchange = "NFO"
-                bin_size = 12.5
-                lot_size = 25
-                cutoff_time_str = "09:21" if nifty_anchor_time == "auto" else nifty_anchor_time
-                trade_start_hhmm = 918 if cutoff_time_str == "09:15" else 925
-                eod_cutoff_hhmm = 1435
-            elif sym == "BANKNIFTY":
-                token = cache.get("BANKNIFTY_FUT", {}).get("token", "58872")
-                exchange = "NFO"
-                bin_size = 25.0
-                lot_size = 15
-                cutoff_time_str = "09:15" if nifty_anchor_time == "auto" else nifty_anchor_time
-                trade_start_hhmm = 918 if cutoff_time_str == "09:15" else 925
-                eod_cutoff_hhmm = 1435
-            else:  # CRUDEOIL
-                token = cache.get("CRUDEOIL_FUT", {}).get("token", "576264")
-                exchange = "MCX"
-                bin_size = 4.0
-                lot_size = 100
-                cutoff_time_str = "09:15"
+            exchange = spec["exchange"]
+            cache_key = spec["cache_key"]
+            token = (
+                cache.get(cache_key, {}).get("token")
+                or config.ANGEL_TOKENS.get(cache_key, {}).get("token")
+                or spec["default_token"]
+            )
+            if exchange == "MCX":
+                cutoff_time_str = spec["anchor_time"]
                 trade_start_hhmm = crude_start_hhmm
-                eod_cutoff_hhmm = 2245
+            else:
+                cutoff_time_str = spec["anchor_time"] if nifty_anchor_time == "auto" else nifty_anchor_time
+                trade_start_hhmm = 918 if cutoff_time_str == "09:15" else 925
+            eod_cutoff_hhmm = spec["eod_hhmm"]
 
             if preloaded_data is not None:
                 if sym not in preloaded_data:
@@ -565,8 +635,8 @@ def run_frvp_historical_backtest(
             prev_date = sorted_dates[i - 1]
             prev_day_candles = daily_candles[prev_date]
 
-            if is_btc:
-                # Master Guide BTC SOP: Anchor previous 24h cycle (03:30 AM -> 03:30 AM IST)
+            if is_crypto:
+                # Master Guide Crypto SOP: Anchor previous 24h cycle (03:30 AM -> 03:30 AM IST)
                 anchor_candles_raw = [c["raw"] for c in prev_day_candles]
                 session_candles = curr_day_candles
                 cutoff_dt = curr_day_candles[0]["dt"]
@@ -594,7 +664,7 @@ def run_frvp_historical_backtest(
             except Exception:
                 continue
 
-            if not is_btc:
+            if not is_crypto:
                 for c in curr_day_candles:
                     if c["dt"] <= cutoff_dt:
                         b_key = (c["dt"].date(), c["dt"].hour, c["dt"].minute // 15)
@@ -616,8 +686,8 @@ def run_frvp_historical_backtest(
                 }
                 for lvn in profile.lvns
             ]
-            # Retain VAL/VAH edge extreme shelves for BANKNIFTY, CRUDEOIL, BTC (or fallback if no valleys)
-            if sym != "NIFTY" or not nodes:
+            # Retain VAL/VAH edge extreme shelves where configured (or fallback if no valleys)
+            if spec["include_va_shelves"] or not nodes:
                 if not any(abs(n["lvn"].center_price - profile.val) <= bin_size * 1.5 for n in nodes):
                     nodes.append({
                         "lvn": LVNZone(profile.val, round(profile.val - bin_size, 2), round(profile.val + bin_size, 2), 0, 0.35, poc, profile.val, "SUPPORT"),
@@ -630,13 +700,13 @@ def run_frvp_historical_backtest(
                     })
 
             if verbose:
-                print(f"\n[{curr_date}] Calibration ({'03:30-03:30 IST' if is_btc else f'up to {cutoff_time_str}'}):")
+                print(f"\n[{curr_date}] Calibration ({'03:30-03:30 IST' if is_crypto else f'up to {cutoff_time_str}'}):")
                 print(f"  Shape: {shape} | POC: {poc:.2f} | VAH: {profile.vah:.2f} | VAL: {profile.val:.2f}")
                 print(f"  Identified LVNs ({len(profile.lvns)}): {[f'{l.center_price:.1f} (Z: {l.price_low:.1f}-{l.price_high:.1f})' for l in profile.lvns]}")
 
             # Intraday session VWAP accumulator
             cum_pv, cum_vol = 0.0, 0.0
-            if not is_btc:
+            if not is_crypto:
                 for c in curr_day_candles:
                     if c["dt"] <= cutoff_dt:
                         tp_c = (c["high"] + c["low"] + c["close"]) / 3.0
@@ -647,7 +717,7 @@ def run_frvp_historical_backtest(
             session_trade_count = 0
             session_loss_count = 0
             MAX_TRADES_PER_DAY = 3
-            MAX_LOSSES_PER_DAY = 3 if is_btc else 2
+            MAX_LOSSES_PER_DAY = 3 if is_crypto else 2
 
             for c_idx, candle in enumerate(session_candles):
                 b_key = (candle["dt"].date(), candle["dt"].hour, candle["dt"].minute // 15)
@@ -693,15 +763,15 @@ def run_frvp_historical_backtest(
                 if c_idx <= busy_until_idx or session_trade_count >= MAX_TRADES_PER_DAY or session_loss_count >= MAX_LOSSES_PER_DAY:
                     continue
 
-                if not is_btc:
+                if not is_crypto:
                     hhmm = c_time.hour * 100 + c_time.minute
                     if hhmm < trade_start_hhmm or hhmm > eod_cutoff_hhmm:
                         continue
-                    # NSE Institutional Mid-Day Chop Guard (11:00 - 13:15 IST)
-                    if sym in ("NIFTY", "BANKNIFTY") and 1100 <= hhmm <= 1315:
+                    # NSE/BSE Institutional Mid-Day Chop Guard (11:00 - 13:15 IST)
+                    if spec["chop_guard"] and 1100 <= hhmm <= 1315:
                         continue
                 else:
-                    # BTC Active Global Sessions: avoid dead post-Asia chop (06-10 IST) & NY Equity Open spike (19-21 IST)
+                    # Crypto Active Global Sessions: avoid dead post-Asia chop (06-10 IST) & NY Equity Open spike (19-21 IST)
                     if (6 <= c_time.hour <= 10) or (19 <= c_time.hour <= 21):
                         continue
 
@@ -714,11 +784,15 @@ def run_frvp_historical_backtest(
                 ema21 = _calc_ema(bars_15m_closes[-120:] + [cur_15m_close], 21)
                 mtf_trend = "BULLISH" if c_close > ema9 > ema21 else ("BEARISH" if c_close < ema9 < ema21 else "NEUTRAL")
 
-                curr_sym_sign = "$" if is_btc else "₹"
-                curr_footprint = synthesize_candle_footprint(candle, bin_size=bin_size)
+                curr_sym_sign = "$" if is_crypto else "₹"
+                fp_kwargs = {}
+                if fp_bin is not None:
+                    fp_kwargs["footprint_bin_size"] = fp_bin
+                    fp_kwargs["min_imb_vol"] = min_imb
+                    fp_kwargs["symbol"] = sym
+                curr_footprint = synthesize_candle_footprint(candle, bin_size=bin_size, **fp_kwargs)
                 prev_candle = session_candles[c_idx - 1] if c_idx > 0 else None
-                prev_footprint = synthesize_candle_footprint(prev_candle, bin_size=bin_size) if prev_candle else None
-                min_cpos = 0.65 if sym in ("NIFTY", "CRUDEOIL") else 0.55
+                prev_footprint = synthesize_candle_footprint(prev_candle, bin_size=bin_size, **fp_kwargs) if prev_candle else None
 
                 for n in nodes:
                     lvn = n["lvn"]
@@ -735,7 +809,7 @@ def run_frvp_historical_backtest(
                         delta_val = c_delta if c_delta is not None else curr_footprint.delta
                         if delta_val <= 0:
                             continue
-                        vol_ok = c_vol >= (avg_vol * (1.0 if is_btc else 1.05))
+                        vol_ok = c_vol >= (avg_vol * (1.0 if is_crypto else 1.05))
                         close_pos = (c_close - c_low) / rng
                         is_rej = (c_close >= lvn.price_low) and (c_close >= c_open) and (close_pos >= min_cpos)
                         val_sweep = (c_low <= profile.val and c_close >= profile.val)
@@ -744,33 +818,33 @@ def run_frvp_historical_backtest(
 
                         if "D-Shape" in shape:
                             continue
-                        if not is_btc and "b-Shape" in shape and mtf_trend != "BULLISH":
+                        if not is_crypto and "b-Shape" in shape and mtf_trend != "BULLISH":
                             continue
                         if sym == "NIFTY" and "P-Shape" in shape:
                             continue
                         if mtf_trend == "BEARISH":
                             continue
-                        if sym == "BANKNIFTY" and c_close < sess_vwap:
+                        if spec["vwap_align"] and c_close < sess_vwap:
                             continue
-                        max_chase = max(bin_size * 2.5, atr * 0.8) if is_btc else (bin_size * 2.5)
+                        max_chase = max(bin_size * 2.5, atr * 0.8) if is_crypto else (bin_size * 2.5)
                         if c_close > lvn.price_high + max_chase:
                             continue
 
                         entry = c_close
                         sl = round(min(lvn.price_low - bin_size * 1.5, c_low - max(bin_size, atr * 0.4)), 2)
                         risk = max(bin_size * 1.5, round(entry - sl, 2))
-                        poc_r = 1.0 if is_btc else 1.15
-                        tgt_r = 1.2 if is_btc else 1.3
+                        poc_r = 1.0 if is_crypto else 1.15
+                        tgt_r = 1.2 if is_crypto else 1.3
                         if poc >= entry + risk * poc_r:
                             tp1 = round(poc, 2)
-                            tp2 = round(max(lvn.upper_hvn, profile.vah, tp1 + risk) if is_btc else max(lvn.upper_hvn, profile.vah, entry + risk * 2.5), 2)
+                            tp2 = round(max(lvn.upper_hvn, profile.vah, tp1 + risk) if is_crypto else max(lvn.upper_hvn, profile.vah, entry + risk * 2.5), 2)
                         else:
                             tgt = max(lvn.upper_hvn, profile.vah)
                             tp1 = round(tgt, 2) if tgt >= entry + risk * tgt_r else round(entry + risk * 2.0, 2)
                             tp2 = round(max(tp1 + risk * 1.5, entry + risk * 3.0), 2)
 
                         reward1 = round(tp1 - entry, 2)
-                        if reward1 / risk < (1.1 if is_btc else 1.15):
+                        if reward1 / risk < (1.1 if is_crypto else 1.15):
                             continue
 
                         trade_res = _simulate_trade_candles(session_candles[c_idx + 1:], entry, sl, tp1, tp2, "LONG")
@@ -816,7 +890,7 @@ def run_frvp_historical_backtest(
                         delta_val = c_delta if c_delta is not None else curr_footprint.delta
                         if delta_val >= 0:
                             continue
-                        vol_ok = c_vol >= (avg_vol * (1.0 if is_btc else 1.05))
+                        vol_ok = c_vol >= (avg_vol * (1.0 if is_crypto else 1.05))
                         close_pos = (c_high - c_close) / rng
                         is_rej = (c_close <= lvn.price_high) and (c_close <= c_open) and (close_pos >= min_cpos)
                         vah_sweep = (c_high >= profile.vah and c_close <= profile.vah)
@@ -825,31 +899,31 @@ def run_frvp_historical_backtest(
 
                         if "D-Shape" in shape:
                             continue
-                        if not is_btc and "P-Shape" in shape and mtf_trend != "BEARISH":
+                        if not is_crypto and "P-Shape" in shape and mtf_trend != "BEARISH":
                             continue
                         if mtf_trend == "BULLISH":
                             continue
-                        if sym == "BANKNIFTY" and c_close > sess_vwap:
+                        if spec["vwap_align"] and c_close > sess_vwap:
                             continue
-                        max_chase = max(bin_size * 2.5, atr * 0.8) if is_btc else (bin_size * 2.5)
+                        max_chase = max(bin_size * 2.5, atr * 0.8) if is_crypto else (bin_size * 2.5)
                         if c_close < lvn.price_low - max_chase:
                             continue
 
                         entry = c_close
                         sl = round(max(lvn.price_high + bin_size * 1.5, c_high + max(bin_size, atr * 0.4)), 2)
                         risk = max(bin_size * 1.5, round(sl - entry, 2))
-                        poc_r = 1.0 if is_btc else 1.15
-                        tgt_r = 1.2 if is_btc else 1.3
+                        poc_r = 1.0 if is_crypto else 1.15
+                        tgt_r = 1.2 if is_crypto else 1.3
                         if poc <= entry - risk * poc_r:
                             tp1 = round(poc, 2)
-                            tp2 = round(min(lvn.lower_hvn, profile.val, tp1 - risk) if is_btc else min(lvn.lower_hvn, profile.val, entry - risk * 2.5), 2)
+                            tp2 = round(min(lvn.lower_hvn, profile.val, tp1 - risk) if is_crypto else min(lvn.lower_hvn, profile.val, entry - risk * 2.5), 2)
                         else:
                             tgt = min(lvn.lower_hvn, profile.val)
                             tp1 = round(tgt, 2) if tgt <= entry - risk * tgt_r else round(entry - risk * 2.0, 2)
                             tp2 = round(min(tp1 - risk * 1.5, entry - risk * 3.0), 2)
 
                         reward1 = round(entry - tp1, 2)
-                        if reward1 / risk < (1.1 if is_btc else 1.15):
+                        if reward1 / risk < (1.1 if is_crypto else 1.15):
                             continue
 
                         trade_res = _simulate_trade_candles(session_candles[c_idx + 1:], entry, sl, tp1, tp2, "SHORT")
@@ -1039,9 +1113,11 @@ def _print_frvp_summary(trades: list, symbol: str, lot_size: int) -> dict:
         else:
             cur_consec = 0
 
-    is_btc = ("BTC" in symbol.upper())
-    cur = "$" if is_btc else "₹"
-    unit_label = "1 BTC" if is_btc else f"1 Lot (Size: {lot_size})"
+    sym_up = symbol.upper()
+    bt_spec = ASSET_BT_SPECS.get(sym_up, {})
+    is_crypto = ("BTC" in sym_up) or ("ETH" in sym_up)
+    cur = "$" if is_crypto else "₹"
+    unit_label = bt_spec.get("unit_label", "1 BTC" if "BTC" in sym_up else "1 ETH") if is_crypto else f"1 Lot (Size: {lot_size})"
 
     print("\n" + "="*70)
     print(f"   🏆 PERFORMANCE REPORT: INSTITUTIONAL FRVP & LVN ({symbol})")
@@ -1054,19 +1130,21 @@ def _print_frvp_summary(trades: list, symbol: str, lot_size: int) -> dict:
     print(f"  ──────────────────────────────────────────────────────────────────")
     print(f"  Net Points Captured         : {net_pts:+,.2f} pts")
     print(f"  Gross PnL ({unit_label:16s}): {cur}{net_pnl:+,.2f}")
-    if is_btc:
-        est_fees = sum(t["entry"] * 0.0008 for t in trades)
+    if is_crypto:
+        fee_rate = bt_spec.get("fee_rate", 0.0008)
+        est_fees = sum(t["entry"] * fee_rate for t in trades)
         print(f"  Est Exchange Fees (0.08% RT): -{cur}{est_fees:,.2f}")
-        print(f"  Net After Fees (1 BTC)      : {cur}{net_pnl - est_fees:+,.2f}")
+        print(f"  Net After Fees ({unit_label:11s}): {cur}{net_pnl - est_fees:+,.2f}")
     else:
         # Indian Futures round-trip transaction costs + 1-tick slippage
-        is_crude = ("CRUDE" in symbol.upper())
-        slippage_pts_rt = 1.0 if is_crude else (4.0 if "BANKNIFTY" in symbol.upper() else 2.0)
+        is_mcx = ("CRUDE" in sym_up) or ("GOLD" in sym_up)
+        slippage_pts_rt = bt_spec.get("slippage_pts_rt", 1.0 if is_mcx else (4.0 if "BANKNIFTY" in sym_up else 2.0))
+        stt_rate = bt_spec.get("stt_rate", 0.0001 if is_mcx else 0.0002)
         est_fees = 0.0
         for t in trades:
             notional = t["entry"] * lot_size
             brokerage_gst = 40.0 * 1.18
-            stt_ctt = notional * (0.0001 if is_crude else 0.0002)
+            stt_ctt = notional * stt_rate
             exch_sebi_stamp = notional * 0.00008
             slippage_inr = slippage_pts_rt * lot_size
             est_fees += brokerage_gst + stt_ctt + exch_sebi_stamp + slippage_inr
@@ -1101,38 +1179,43 @@ def _preload_historical_dataset(targets: list, max_days: int) -> dict:
     import json
     import config
     preloaded = {}
-    need_angel = any(t in ("NIFTY", "BANKNIFTY", "CRUDEOIL") for t in targets)
+    need_angel = any(ASSET_BT_SPECS.get(t, {}).get("kind") == "angel" for t in targets)
     now = datetime.now()
     from_dt = now - timedelta(days=max_days)
 
     if need_angel:
         from SmartApi.smartConnect import SmartConnect
         import pyotp
-        with open(Path(__file__).parent / "instruments_cache.json") as f:
-            cache = json.load(f)
+        cache_path = Path(__file__).parent / "instruments_cache.json"
+        cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
         try:
             smart = SmartConnect(api_key=config.ANGEL_API_KEY, timeout=20)
             totp = pyotp.TOTP(config.ANGEL_TOTP_SECRET).now()
             auth_resp = smart.generateSession(config.ANGEL_CLIENT_CODE, config.ANGEL_PIN, totp)
             if auth_resp.get("status"):
-                token_map = {
-                    "NIFTY": ("NFO", cache.get("NIFTY_FUT", {}).get("token", "58875")),
-                    "BANKNIFTY": ("NFO", cache.get("BANKNIFTY_FUT", {}).get("token", "58872")),
-                    "CRUDEOIL": ("MCX", cache.get("CRUDEOIL_FUT", {}).get("token", "576264")),
-                }
                 for sym in targets:
-                    if sym in token_map:
-                        exch, tok = token_map[sym]
+                    spec = ASSET_BT_SPECS.get(sym, {})
+                    if spec.get("kind") == "angel":
+                        exch = spec["exchange"]
+                        cache_key = spec["cache_key"]
+                        tok = (
+                            cache.get(cache_key, {}).get("token")
+                            or config.ANGEL_TOKENS.get(cache_key, {}).get("token")
+                            or spec["default_token"]
+                        )
                         print(f"[Suite Fetch] Downloading {max_days}d 3m bars for {sym} ({exch}:{tok})...")
                         preloaded[sym] = _fetch_smartapi_candles_chunked(smart, exch, tok, from_dt, now)
         except Exception as e:
             print(f"❌ Angel One preload error: {e}")
 
-    if "BTC" in targets:
+    crypto_targets = [t for t in targets if ASSET_BT_SPECS.get(t, {}).get("kind") == "crypto"]
+    if crypto_targets:
         from btc_client import fetch_btc_klines
         btc_days = max(max_days, 21)
-        print(f"[Suite Fetch] Downloading {btc_days}d 15m bars for BTCUSDT (Binance)...")
-        preloaded["BTC"] = fetch_btc_klines("15m", days=btc_days, symbol="BTCUSDT")
+        for sym in crypto_targets:
+            binance_sym = ASSET_BT_SPECS[sym]["binance_symbol"]
+            print(f"[Suite Fetch] Downloading {btc_days}d 15m bars for {binance_sym} (Binance)...")
+            preloaded[sym] = fetch_btc_klines("15m", days=btc_days, symbol=binance_sym)
 
     return preloaded
 
@@ -1144,7 +1227,7 @@ def run_multi_window_backtest(
     nifty_anchor_time: str = "auto",
 ) -> dict:
     """Runs walk-forward multi-window backtests across specified lookbacks and prints comparison matrix."""
-    targets = ["NIFTY", "BANKNIFTY", "CRUDEOIL", "BTC"] if symbol.upper() == "ALL" else [symbol.upper()]
+    targets = _resolve_bt_targets(symbol)
     preloaded = _preload_historical_dataset(targets, max(windows))
 
     matrix = {}
@@ -1170,7 +1253,7 @@ def run_multi_window_backtest(
     print("  " + "-"*90)
     for w in windows:
         for sym, st in (matrix.get(w) or {}).items():
-            cur = "$" if "BTC" in sym else "₹"
+            cur = "$" if ("BTC" in sym.upper() or "ETH" in sym.upper()) else "₹"
             print(
                 f"  {str(w)+'d':<7} | {sym:<10} | {st['trades']:<6} | {st['win_rate']:>5.1f}%  | "
                 f"{st.get('protected_rate', st['win_rate']):>5.1f}% | {st['profit_factor']:<6.2f} | "
@@ -1187,12 +1270,12 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Institutional Backtester")
     parser.add_argument("--strategy",     choices=["frvp", "csv"], default="frvp", help="Strategy to backtest (default: frvp)")
-    parser.add_argument("--symbol",       choices=["NIFTY", "BANKNIFTY", "CRUDEOIL", "BTC", "ALL"], default="ALL", help="Asset symbol (default: ALL)")
+    parser.add_argument("--symbol",       choices=["NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX", "CRUDEOIL", "GOLD", "BTC", "ETH", "ALL"], default="ALL", help="Asset symbol (default: ALL)")
     parser.add_argument("--days",         type=int, default=60, help="Historical days to backtest (default: 60)")
     parser.add_argument("--suite",        action="store_true", help="Run multiple rolling windows (default: 30,90,180,365)")
     parser.add_argument("--windows",      type=str, default="30,90,180,365", help="Comma-separated window days for --suite")
-    parser.add_argument("--crude-start",  type=int, default=1100, help="Crude entry start HHMM IST (default: 1100)")
-    parser.add_argument("--nifty-anchor", choices=["auto", "09:21", "09:15"], default="auto", help="FRVP anchor cutoff (default: auto -> NIFTY 09:21, BANKNIFTY 09:15)")
+    parser.add_argument("--crude-start",  type=int, default=1100, help="Crude/Gold entry start HHMM IST (default: 1100)")
+    parser.add_argument("--nifty-anchor", choices=["auto", "09:21", "09:15"], default="auto", help="FRVP anchor cutoff (default: auto -> NIFTY 09:21, Others 09:15)")
     parser.add_argument("--last",         type=int, default=None, help="(csv mode) Only backtest last N signals")
     parser.add_argument("--show-trades",  action="store_true", help="Print per-trade details")
     args = parser.parse_args()

@@ -37,7 +37,12 @@ class ConfluenceEngine:
 
         # ── 0. Market Hours Guard (Asset-Aware: NSE, MCX, or 24/7 BINANCE) ───
         sym_up = symbol.upper()
-        exchange = "BINANCE" if "BTC" in sym_up else ("MCX" if "CRUDE" in sym_up else "NSE")
+        if ("BTC" in sym_up) or ("ETH" in sym_up):
+            exchange = "BINANCE"
+        elif ("CRUDE" in sym_up) or ("GOLD" in sym_up):
+            exchange = "MCX"
+        else:
+            exchange = "NSE"
         if not is_simulated and not MarketHours.is_market_open(timestamp, exchange=exchange):
             return None
 

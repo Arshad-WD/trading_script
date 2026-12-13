@@ -69,7 +69,7 @@ class MarketHours:
     def is_market_open(now: datetime = None, exchange: str = "NSE") -> bool:
         """Returns True if market is currently open for trading (NSE, MCX, or 24/7 Crypto)."""
         ex = exchange.upper()
-        if ex in ("BINANCE", "CRYPTO", "BTC"):
+        if ex in ("BINANCE", "CRYPTO", "BTC", "ETH", "BTCUSDT", "ETHUSDT"):
             return True
         now = now or MarketHours.now_ist()
         d = now.date()
@@ -123,10 +123,10 @@ class MarketHours:
         """Human-readable phase name for logging."""
         now = now or MarketHours.now_ist()
         ex = exchange.upper()
-        if ex in ("BINANCE", "CRYPTO", "BTC"):
+        if ex in ("BINANCE", "CRYPTO", "BTC", "ETH", "BTCUSDT", "ETHUSDT"):
             t = now.time()
             if time(0, 0) <= t <= time(14, 30):
-                return "BTC_ASIA_MORNING_PRIME"
+                return "CRYPTO_ASIA_MORNING_PRIME"
             return "CRYPTO_24X7_ACTIVE"
         if not MarketHours.is_market_open(now, exchange=exchange):
             return "CLOSED"

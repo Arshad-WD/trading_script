@@ -112,20 +112,13 @@ class AngelClientManager:
                 return []
 
         if exchange_tokens is None:
-            nfo_tokens = [
-                t for t in [
-                    config.ANGEL_TOKENS.get("NIFTY_FUT", {}).get("token"),
-                    config.ANGEL_TOKENS.get("BANKNIFTY_FUT", {}).get("token"),
-                ] if t
-            ]
-            exchange_tokens = {
-                "NSE": [
-                    config.ANGEL_TOKENS["NIFTY_SPOT"]["token"],
-                    config.ANGEL_TOKENS["BANKNIFTY_SPOT"]["token"],
-                ],
-                "NFO": nfo_tokens,
-                "MCX": [config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"]],
-            }
+            exchange_tokens = {}
+            for key in ("NIFTY_SPOT", "BANKNIFTY_SPOT", "FINNIFTY_SPOT", "SENSEX_SPOT",
+                        "NIFTY_FUT", "BANKNIFTY_FUT", "FINNIFTY_FUT", "SENSEX_FUT",
+                        "CRUDEOIL_FUT", "GOLD_FUT"):
+                spec = config.ANGEL_TOKENS.get(key)
+                if spec and spec.get("token"):
+                    exchange_tokens.setdefault(spec["exchange"], []).append(spec["token"])
 
         try:
             data = self.smart_api.getMarketData(

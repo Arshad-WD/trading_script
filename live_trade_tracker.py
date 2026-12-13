@@ -22,6 +22,8 @@ class ActiveTrade:
     tp1: float
     tp2: float
     opened_at: datetime
+    initial_risk: float = 0.0
+    be_armed: bool = False
     tp1_hit: bool = False
     runner_cum_delta: float = 0.0
     runner_vol_seen: float = 0.0
@@ -39,14 +41,17 @@ class LiveTradeTracker:
         if sym in self.active_trades:
             return  # Already tracking an open position on this symbol
 
+        entry_f = float(signal["entry"])
+        sl_f = float(signal["stop_loss"])
         self.active_trades[sym] = ActiveTrade(
             symbol=sym,
             direction=signal["direction"],
-            entry=float(signal["entry"]),
-            sl=float(signal["stop_loss"]),
+            entry=entry_f,
+            sl=sl_f,
             tp1=float(signal["target_1"]),
             tp2=float(signal["target_2"]),
             opened_at=timestamp or datetime.now(),
+            initial_risk=abs(entry_f - sl_f),
         )
 
     def on_tick(
@@ -58,18 +63,21 @@ class LiveTradeTracker:
         side: str = "BUY",
         notifier=None,
     ) -> Optional[dict]:
-        """Evaluates SL, TP1->CTC, TP2, and Step 13 CVD-flip runner exit on every tick."""
+        """Evaluates SL, pre-TP1 +0.85R Breakeven lock, TP1->CTC, TP2, and Step 13 CVD-flip runner exit."""
         sym = symbol.upper()
         trade = self.active_trades.get(sym)
         if not trade or price <= 0:
             return None
 
         signed_delta = inc_vol if side == "BUY" else -inc_vol
+        risk = trade.initial_risk if trade.initial_risk > 0 else abs(trade.entry - trade.sl)
 
         if trade.direction == "LONG":
             if not trade.tp1_hit:
                 if price <= trade.sl:
-                    return self._close(sym, "LOSS_SL", price, -(trade.entry - trade.sl), timestamp, notifier)
+                    outcome = "BE_EXIT" if (trade.be_armed and price >= trade.entry) else "LOSS_SL"
+                    pts = round(trade.sl - trade.entry, 2)
+                    return self._close(sym, outcome, price, pts, timestamp, notifier)
                 if price >= trade.tp1:
                     trade.tp1_hit = True
                     trade.sl = trade.entry  # Step 12: Shift SL to CTC
@@ -79,6 +87,10 @@ class LiveTradeTracker:
                     if price >= trade.tp2:
                         pts = round(0.5 * (trade.tp1 - trade.entry) + 0.5 * (trade.tp2 - trade.entry), 2)
                         return self._close(sym, "WIN_TP2", price, pts, timestamp, notifier)
+                elif not trade.be_armed and risk > 0 and price >= trade.entry + 0.85 * risk:
+                    trade.be_armed = True
+                    trade.sl = max(trade.sl, round(trade.entry + 0.05 * risk, 2))
+                    self._notify_breakeven(trade, price, notifier)
             else:
                 trade.runner_cum_delta += signed_delta
                 trade.runner_vol_seen += max(0.0, inc_vol)
@@ -95,7 +107,9 @@ class LiveTradeTracker:
         else:  # SHORT
             if not trade.tp1_hit:
                 if price >= trade.sl:
-                    return self._close(sym, "LOSS_SL", price, -(trade.sl - trade.entry), timestamp, notifier)
+                    outcome = "BE_EXIT" if (trade.be_armed and price <= trade.entry) else "LOSS_SL"
+                    pts = round(trade.entry - trade.sl, 2)
+                    return self._close(sym, outcome, price, pts, timestamp, notifier)
                 if price <= trade.tp1:
                     trade.tp1_hit = True
                     trade.sl = trade.entry  # Step 12: Shift SL to CTC
@@ -105,6 +119,10 @@ class LiveTradeTracker:
                     if price <= trade.tp2:
                         pts = round(0.5 * (trade.entry - trade.tp1) + 0.5 * (trade.entry - trade.tp2), 2)
                         return self._close(sym, "WIN_TP2", price, pts, timestamp, notifier)
+                elif not trade.be_armed and risk > 0 and price <= trade.entry - 0.85 * risk:
+                    trade.be_armed = True
+                    trade.sl = min(trade.sl, round(trade.entry - 0.05 * risk, 2))
+                    self._notify_breakeven(trade, price, notifier)
             else:
                 trade.runner_cum_delta += signed_delta
                 trade.runner_vol_seen += max(0.0, inc_vol)
@@ -120,6 +138,16 @@ class LiveTradeTracker:
                     return self._close(sym, "WIN_CVD_EXIT", price, pts, timestamp, notifier)
 
         return None
+
+    def _notify_breakeven(self, trade: ActiveTrade, price: float, notifier) -> None:
+        msg = (
+            f"🛡️ BREAKEVEN ARMED (+0.85R) ({trade.symbol})\n"
+            f"Direction : {trade.direction}\n"
+            f"Entry     : {trade.entry:.2f} | Current: {price:.2f}\n"
+            f"New SL    : {trade.sl:.2f} (Protected against reversal before TP1 {trade.tp1:.2f})"
+        )
+        if notifier:
+            notifier.send_alert(f"BE LOCKED ({trade.symbol})", msg)
 
     def _notify_tp1_ctc(self, trade: ActiveTrade, price: float, notifier) -> None:
         msg = (

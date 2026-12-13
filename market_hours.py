@@ -94,9 +94,16 @@ class MarketHours:
 
     @staticmethod
     def is_lunch_chop(now: datetime = None) -> bool:
-        """11:45–13:15 — low volume, penalise signals."""
+        """11:00–13:15 — institutional mid-day chop window, signals suppressed."""
         now = now or MarketHours.now_ist()
-        return time(11, 45) <= now.time() <= time(13, 15)
+        return time(11, 0) <= now.time() <= time(13, 15)
+
+    @staticmethod
+    def is_btc_active_window(now: datetime = None) -> bool:
+        """Filters out dead post-Asia chop (06:00–10:59 IST) and NY Equity Open whipsaw (19:00–21:59 IST)."""
+        now = now or MarketHours.now_ist()
+        h = now.hour
+        return not ((6 <= h <= 10) or (19 <= h <= 21))
 
     @staticmethod
     def is_prime_window(now: datetime = None) -> bool:

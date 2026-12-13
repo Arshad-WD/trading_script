@@ -390,18 +390,18 @@ def run_angel_live(with_btc: bool = False):
     tick_recorder = TickRecorder()
 
     # ── STEP 4: Calibrate FRVP & LVN Engines on Real Futures Volume ────────
-    print("\n[FRVP] Calibrating Fixed Range Volume Profiles (Anchor: Prev Session → 09:21 AM)...", flush=True)
+    print("\n[FRVP] Calibrating Fixed Range Volume Profiles (NIFTY->09:21 | BANKNIFTY/CRUDE->09:15)...", flush=True)
     frvp_engine_nifty = fetch_and_calibrate_smartapi(
         smart_api=client.smart_api, symbol="NIFTY", exchange="NFO",
-        token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5
+        token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5, anchor_time="09:21"
     )
     frvp_engine_bn = fetch_and_calibrate_smartapi(
         smart_api=client.smart_api, symbol="BANKNIFTY", exchange="NFO",
-        token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0
+        token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0, anchor_time="09:15"
     )
     frvp_engine_crude = fetch_and_calibrate_smartapi(
         smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
-        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0
+        token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0, anchor_time="09:15"
     )
     print(frvp_engine_nifty.format_calibration_report(), flush=True)
     print(frvp_engine_bn.format_calibration_report(), flush=True)
@@ -410,9 +410,10 @@ def run_angel_live(with_btc: bool = False):
     notifier.send_alert("VOLUME PROFILE BENCHMARK (BANKNIFTY)", frvp_engine_bn.format_calibration_report())
     notifier.send_alert("VOLUME PROFILE BENCHMARK (CRUDE)", frvp_engine_crude.format_calibration_report())
 
-    # Background auto-recalibration at 09:21:05 IST (NSE) & 09:15:05 IST (MCX)
+    # Background auto-recalibration: NIFTY 09:21 IST | BANKNIFTY & CRUDEOIL 09:15 IST
     def _frvp_recal_loop():
         last_nifty_date = None
+        last_bn_date = None
         last_crude_date = None
         while True:
             time.sleep(20)
@@ -421,30 +422,32 @@ def run_angel_live(with_btc: bool = False):
                 continue
             today = now_ist.date()
             hhmm = now_ist.hour * 100 + now_ist.minute
+            if hhmm >= 915 and last_bn_date != today and MarketHours.is_market_open(now_ist, exchange="NSE"):
+                fresh_bn = fetch_and_calibrate_smartapi(
+                    smart_api=client.smart_api, symbol="BANKNIFTY", exchange="NFO",
+                    token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0, anchor_time="09:15"
+                )
+                if fresh_bn.profile:
+                    frvp_engine_bn.profile = fresh_bn.profile
+                    frvp_engine_bn.active_lvns = fresh_bn.active_lvns
+                    frvp_engine_bn._flip_counts.clear()
+                    notifier.send_alert("FRVP AUTO-RECALIBRATED (BANKNIFTY 09:15)", frvp_engine_bn.format_calibration_report())
+                last_bn_date = today
             if hhmm >= 921 and last_nifty_date != today and MarketHours.is_market_open(now_ist, exchange="NSE"):
                 fresh = fetch_and_calibrate_smartapi(
                     smart_api=client.smart_api, symbol="NIFTY", exchange="NFO",
-                    token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5
+                    token=config.ANGEL_TOKENS["NIFTY_FUT"]["token"], bin_size=12.5, anchor_time="09:21"
                 )
                 if fresh.profile:
                     frvp_engine_nifty.profile = fresh.profile
                     frvp_engine_nifty.active_lvns = fresh.active_lvns
                     frvp_engine_nifty._flip_counts.clear()
                     notifier.send_alert("FRVP AUTO-RECALIBRATED (NIFTY 09:21)", frvp_engine_nifty.format_calibration_report())
-                fresh_bn = fetch_and_calibrate_smartapi(
-                    smart_api=client.smart_api, symbol="BANKNIFTY", exchange="NFO",
-                    token=config.ANGEL_TOKENS["BANKNIFTY_FUT"]["token"], bin_size=25.0
-                )
-                if fresh_bn.profile:
-                    frvp_engine_bn.profile = fresh_bn.profile
-                    frvp_engine_bn.active_lvns = fresh_bn.active_lvns
-                    frvp_engine_bn._flip_counts.clear()
-                    notifier.send_alert("FRVP AUTO-RECALIBRATED (BANKNIFTY 09:21)", frvp_engine_bn.format_calibration_report())
                 last_nifty_date = today
             if hhmm >= 915 and last_crude_date != today:
                 fresh_c = fetch_and_calibrate_smartapi(
                     smart_api=client.smart_api, symbol="CRUDEOIL", exchange="MCX",
-                    token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0
+                    token=config.ANGEL_TOKENS["CRUDEOIL_FUT"]["token"], bin_size=4.0, anchor_time="09:15"
                 )
                 if fresh_c.profile:
                     frvp_engine_crude.profile = fresh_c.profile

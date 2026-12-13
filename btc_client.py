@@ -42,10 +42,17 @@ def fetch_btc_klines(
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     start_ms = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp() * 1000)
 
+    interval_minutes = {
+        "1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30,
+        "1h": 60, "2h": 120, "4h": 240, "6h": 360, "12h": 720, "1d": 1440,
+    }
+    bar_mins = interval_minutes.get(interval, 15)
+    max_pages = max(15, int((days * 1440) / (bar_mins * 1000)) + 3)
+
     all_rows = []
     cur_start = start_ms
 
-    for _ in range(15):  # max 15 pages * 1000 = 15,000 candles
+    for _ in range(max_pages):  # dynamic pagination across multi-month/year horizons
         if cur_start >= end_ms:
             break
         batch = None

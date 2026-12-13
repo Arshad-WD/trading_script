@@ -695,11 +695,13 @@ def build_callbacks(
                 notifier.send_alert("BANKNIFTY WHALE ABSORPTION", a["formatted_message"])
 
         mtf_bn_state = mtf_filter_bn.get_bias() if mtf_filter_bn else None
+        bn_vwap_val = state_ref.get("bn_vwap_state", {}).get("vwap")
         if frvp_engine_bn:
             bn_sig = frvp_engine_bn.on_tick(
                 timestamp=now, price=bn_ltp, volume=inc_vol, side=side,
                 whale_alert=state_ref.get("last_bn_whale"),
                 dom_state=dom_state, mtf_state=mtf_bn_state,
+                sess_vwap=bn_vwap_val,
             )
             if bn_sig:
                 _dispatch_setup(bn_sig, "A+ INSTITUTIONAL LVN SETUP (BANKNIFTY FUT)", timestamp=now)

@@ -732,12 +732,18 @@ class FRVPLVNEngine:
         symbol: str = "NIFTY",
         bin_size: Optional[float] = None,
         footprint_bin_size: Optional[float] = None,
+        include_va_shelves: Optional[bool] = None,
     ):
         self.symbol = symbol
         specs = get_index_specs(symbol)
         self.bin_size = bin_size if bin_size is not None else specs["profile_bin"]
         sym_up = symbol.upper()
         is_btc = "BTC" in sym_up
+        # NIFTY uses pure structural LVNs (excluding 0-vol synthetic VA edges); BANKNIFTY/CRUDEOIL/BTC retain VA edge shelves.
+        if include_va_shelves is None:
+            self.include_va_shelves = ("NIFTY" not in sym_up) or ("BANKNIFTY" in sym_up)
+        else:
+            self.include_va_shelves = include_va_shelves
         # Micro footprint keeps fine tick granularity while FRVP uses volatility-scaled bins
         self.footprint_bin_size = footprint_bin_size or specs["footprint_bin"]
         bar_dur = 900 if is_btc else 180
@@ -775,29 +781,30 @@ class FRVPLVNEngine:
         for lvn in self.active_lvns:
             lvn.role = "SUPPORT" if lvn.center_price < self.profile.poc else "RESISTANCE"
 
-        # Register VAL/VAH edge extreme shelves if not already covered by a structural LVN
-        if not any(abs(z.center_price - self.profile.val) <= self.bin_size * 1.5 for z in self.active_lvns):
-            self.active_lvns.append(LVNZone(
-                center_price=self.profile.val,
-                price_low=round(self.profile.val - self.bin_size, 2),
-                price_high=round(self.profile.val + self.bin_size, 2),
-                volume=0.0,
-                relative_depth=0.35,
-                upper_hvn=self.profile.poc,
-                lower_hvn=self.profile.val,
-                role="SUPPORT"
-            ))
-        if not any(abs(z.center_price - self.profile.vah) <= self.bin_size * 1.5 for z in self.active_lvns):
-            self.active_lvns.append(LVNZone(
-                center_price=self.profile.vah,
-                price_low=round(self.profile.vah - self.bin_size, 2),
-                price_high=round(self.profile.vah + self.bin_size, 2),
-                volume=0.0,
-                relative_depth=0.35,
-                upper_hvn=self.profile.vah,
-                lower_hvn=self.profile.poc,
-                role="RESISTANCE"
-            ))
+        # Register VAL/VAH edge extreme shelves when enabled (or as fallback if profile has no internal valleys)
+        if self.include_va_shelves or not self.active_lvns:
+            if not any(abs(z.center_price - self.profile.val) <= self.bin_size * 1.5 for z in self.active_lvns):
+                self.active_lvns.append(LVNZone(
+                    center_price=self.profile.val,
+                    price_low=round(self.profile.val - self.bin_size, 2),
+                    price_high=round(self.profile.val + self.bin_size, 2),
+                    volume=0.0,
+                    relative_depth=0.35,
+                    upper_hvn=self.profile.poc,
+                    lower_hvn=self.profile.val,
+                    role="SUPPORT"
+                ))
+            if not any(abs(z.center_price - self.profile.vah) <= self.bin_size * 1.5 for z in self.active_lvns):
+                self.active_lvns.append(LVNZone(
+                    center_price=self.profile.vah,
+                    price_low=round(self.profile.vah - self.bin_size, 2),
+                    price_high=round(self.profile.vah + self.bin_size, 2),
+                    volume=0.0,
+                    relative_depth=0.35,
+                    upper_hvn=self.profile.vah,
+                    lower_hvn=self.profile.poc,
+                    role="RESISTANCE"
+                ))
 
         self.current_state = "WAITING_FOR_LVN"
         self._flip_counts.clear()
@@ -868,6 +875,7 @@ class FRVPLVNEngine:
         dom_state: Optional[dict] = None,
         mtf_state: Optional[dict] = None,
         levels: Optional[dict] = None,
+        sess_vwap: Optional[float] = None,
     ) -> Optional[dict]:
         """
         Primary event handler called on each incoming tick.
@@ -943,6 +951,7 @@ class FRVPLVNEngine:
             dom_state=dom_state,
             mtf_state=mtf_state,
             levels=levels,
+            sess_vwap=sess_vwap,
         )
 
         if signal:
@@ -961,6 +970,7 @@ class FRVPLVNEngine:
         dom_state: Optional[dict] = None,
         mtf_state: Optional[dict] = None,
         levels: Optional[dict] = None,
+        sess_vwap: Optional[float] = None,
     ) -> Optional[dict]:
         """
         Evaluates complete institutional confirmation stack at LVN / VA extreme:
@@ -1173,33 +1183,56 @@ class FRVPLVNEngine:
                 score += 10
 
         # ── 7. Profile Shape, Option Walls & MTF Alignment ─────────────────────
+        sym_up = self.symbol.upper()
         shape = self.profile.profile_shape
         is_d_shape = "D-Shape" in shape
         is_p_shape = "P-Shape" in shape
         is_b_bear = "b-Shape" in shape
 
+        if is_d_shape:
+            return None
+        if "NIFTY" in sym_up and "BANKNIFTY" not in sym_up and is_p_shape and direction == "LONG":
+            return None
+
+        # Candle close rejection strength filter for NIFTY & CRUDEOIL (close_pos >= 0.65)
+        if curr_bar and ("CRUDE" in sym_up or ("NIFTY" in sym_up and "BANKNIFTY" not in sym_up)):
+            bar_rng = curr_bar.high - curr_bar.low
+            if bar_rng > 0:
+                cpos = ((curr_bar.close - curr_bar.low) / bar_rng) if direction == "LONG" else ((curr_bar.high - curr_bar.close) / bar_rng)
+                if cpos < 0.65:
+                    return None
+
+        # Session VWAP alignment for BANKNIFTY (validated across full 365d Q1-Q4)
+        if "BANKNIFTY" in sym_up and sess_vwap and sess_vwap > 0:
+            if (direction == "LONG" and price < sess_vwap) or (direction == "SHORT" and price > sess_vwap):
+                return None
+
+        if "BTC" not in sym_up:
+            macro_t = mtf_state.get("trend", "NEUTRAL") if mtf_state else "NEUTRAL"
+            if is_b_bear and direction == "LONG" and macro_t != "BULLISH":
+                return None
+            if is_p_shape and direction == "SHORT" and macro_t != "BEARISH":
+                return None
+
         if is_p_shape:
             if direction == "LONG":
                 score += 10
                 confirmations.append("AMT Shape Aligned: P-Shape Bullish Profile")
-            elif not va_sweep_confirmed:
+            else:
                 score -= 15
                 confirmations.append("Counter-Shape Penalty: SHORT vs P-Shape (-15 pts)")
         elif is_b_bear:
             if direction == "SHORT":
                 score += 10
                 confirmations.append("AMT Shape Aligned: b-Shape Bearish Profile")
-            elif not va_sweep_confirmed:
+            else:
                 score -= 15
                 confirmations.append("Counter-Shape Penalty: LONG vs b-Shape (-15 pts)")
-        elif is_d_shape and not va_sweep_confirmed:
-            # Master Guide Page 5: Avoid low-conviction mid-range D-Shape chop unless outer sweep
-            score -= 15
 
         if levels:
             call_wall = levels.get("call_wall", 0.0)
             put_wall = levels.get("put_wall", 0.0)
-            wall_tol = 20.0 if "CRUDE" in self.symbol.upper() else 40.0
+            wall_tol = 20.0 if "CRUDE" in sym_up else 40.0
             if direction == "SHORT" and call_wall > 0 and abs(price - call_wall) <= wall_tol:
                 score += 15
                 confirmations.append(f"Option Call Wall Confluence ({call_wall:,.0f})")
@@ -1209,35 +1242,32 @@ class FRVPLVNEngine:
 
         if mtf_state:
             macro_trend = mtf_state.get("trend", "NEUTRAL")
+            if (direction == "LONG" and macro_trend == "BEARISH") or (direction == "SHORT" and macro_trend == "BULLISH"):
+                return None
             if (direction == "LONG" and macro_trend == "BULLISH") or (direction == "SHORT" and macro_trend == "BEARISH"):
                 score += 15
                 confirmations.append(f"15M MTF Macro Trend Aligned ({macro_trend})")
-            elif (direction == "LONG" and macro_trend == "BEARISH") or (direction == "SHORT" and macro_trend == "BULLISH"):
-                score -= 15
-                confirmations.append(f"Counter-Trend 15M Warning ({macro_trend}, -15 pts)")
 
         # Session timing & EOD Liquidity Guard
         ts_time = timestamp.time()
-        sym_up = self.symbol.upper()
         if "BTC" in sym_up:
-            # 24/7 Crypto market: Master Guide prime window 00:00 -> 14:30 IST bonus
+            h = ts_time.hour
+            if (6 <= h <= 10) or (19 <= h <= 21):
+                return None
             if time(0, 0) <= ts_time <= time(14, 30):
                 score += 10
                 confirmations.append("BTC Master Guide Prime Window (00:00–14:30 IST, +10 pts)")
         elif "CRUDE" in sym_up:
-            if ts_time >= time(22, 45) and ts_time <= time(23, 55):
+            if ts_time < time(11, 0) or ts_time >= time(22, 45):
                 return None
-            if time(9, 0) <= ts_time < time(13, 30):
-                score -= 15
-                confirmations.append("Thin MCX Morning Session Caution (-15 pts)")
-            elif time(18, 30) <= ts_time <= time(22, 30):
+            if time(18, 30) <= ts_time <= time(22, 30):
                 score += 10
                 confirmations.append("US NYMEX Peak Crude Liquidity Window (+10 pts)")
         else:
-            if time(15, 5) <= ts_time <= time(15, 30):
+            if ts_time >= time(14, 35):
                 return None
-            # NSE Institutional Lunch Chop Guard (11:45 - 13:15 IST)
-            if time(11, 45) <= ts_time <= time(13, 15):
+            # NSE Institutional Mid-Day Chop Guard (11:00 - 13:15 IST)
+            if time(11, 0) <= ts_time <= time(13, 15):
                 return None
 
         score = max(0, min(100, score))
@@ -1248,27 +1278,30 @@ class FRVPLVNEngine:
         # ── 8. Fixed Risk Management & Satyam Sharma Trailing SOP (Steps 11-13) ─
         # Stop Loss strictly beyond LVN outer boundary + volatility buffer.
         tick_offset = round(self.bin_size * 1.5, 2)
+        is_btc = "BTC" in sym_up
+        poc_r = 1.0 if is_btc else 1.15
+        tgt_r = 1.2 if is_btc else 1.3
         if direction == "LONG":
             sl_price = round(lvn.price_low - tick_offset, 2)
             risk = max(self.bin_size * 1.5, round(price - sl_price, 2))
-            min_tp1 = round(price + (risk * 2.0), 2)  # Step 12: Exit half at 1:2 R:R
-            if poc >= min_tp1:
-                tp1 = round(poc, 2)
-            else:
-                tp1 = min_tp1
             upper_target = max(lvn.upper_hvn, self.profile.vah)
-            tp2 = round(max(upper_target, tp1 + risk * 1.0), 2)
+            if poc >= price + risk * poc_r:
+                tp1 = round(poc, 2)
+                tp2 = round(max(upper_target, tp1 + risk if is_btc else price + risk * 2.5), 2)
+            else:
+                tp1 = round(upper_target, 2) if upper_target >= price + risk * tgt_r else round(price + risk * 2.0, 2)
+                tp2 = round(max(tp1 + risk * 1.5, price + risk * 3.0), 2)
             reward_tp1 = round(tp1 - price, 2)
         else:
             sl_price = round(lvn.price_high + tick_offset, 2)
             risk = max(self.bin_size * 1.5, round(sl_price - price, 2))
-            min_tp1 = round(price - (risk * 2.0), 2)  # Step 12: Exit half at 1:2 R:R
-            if poc <= min_tp1:
-                tp1 = round(poc, 2)
-            else:
-                tp1 = min_tp1
             lower_target = min(lvn.lower_hvn, self.profile.val)
-            tp2 = round(min(lower_target, tp1 - risk * 1.0), 2)
+            if poc <= price - risk * poc_r:
+                tp1 = round(poc, 2)
+                tp2 = round(min(lower_target, tp1 - risk if is_btc else price - risk * 2.5), 2)
+            else:
+                tp1 = round(lower_target, 2) if lower_target <= price - risk * tgt_r else round(price - risk * 2.0, 2)
+                tp2 = round(min(tp1 - risk * 1.5, price - risk * 3.0), 2)
             reward_tp1 = round(price - tp1, 2)
 
         rr_tp1 = f"1 : {reward_tp1 / risk:.1f}"
@@ -1381,12 +1414,13 @@ def fetch_and_calibrate_smartapi(
     symbol: str = "NIFTY",
     exchange: str = "NFO",
     token: str = "58875",
-    bin_size: float = 2.5
+    bin_size: float = 2.5,
+    anchor_time: str = "09:21",
 ) -> FRVPLVNEngine:
     """
     Fetches 3-minute candles from Angel One SmartAPI over a 7-day lookback and
     calibrates the FRVP engine accurately even across weekends or holidays.
-    Anchors: Most recent prior session open -> current session 09:21 AM (or latest session).
+    Anchors: Most recent prior session open -> current session `anchor_time` (e.g. 09:21 or 09:15).
     """
     engine = FRVPLVNEngine(symbol=symbol, bin_size=bin_size)
     now = datetime.now()
@@ -1428,15 +1462,16 @@ def fetch_and_calibrate_smartapi(
             sorted_dates = sorted(by_date.keys())
             today = now.date()
 
+            anchor_h, anchor_m = (int(x) for x in anchor_time.split(":"))
             if today in by_date and len(sorted_dates) >= 2:
                 prev_day = sorted_dates[-2]
-                cutoff = now.replace(hour=9, minute=21, second=0, microsecond=0)
+                cutoff = now.replace(hour=anchor_h, minute=anchor_m, second=0, microsecond=0)
                 anchor_pairs = by_date[prev_day] + [p for p in by_date[today] if p[0] <= cutoff]
             elif len(sorted_dates) >= 2:
                 # Running after hours or weekend: anchor second-latest full day + latest opening
                 prev_day = sorted_dates[-2]
                 last_day = sorted_dates[-1]
-                cutoff = datetime.combine(last_day, time(9, 21))
+                cutoff = datetime.combine(last_day, time(anchor_h, anchor_m))
                 anchor_pairs = by_date[prev_day] + [p for p in by_date[last_day] if p[0] <= cutoff]
             else:
                 anchor_pairs = by_date[sorted_dates[-1]]

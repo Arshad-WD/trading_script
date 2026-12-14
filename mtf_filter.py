@@ -59,16 +59,18 @@ class MultiTimeframeFilter:
             "updated_at": "NEVER"
         }
         self._running = False
+        self._initial_delay = 0.0
         self._thread: Optional[threading.Thread] = None
 
-    def start_background_tracker(self):
+    def start_background_tracker(self, initial_delay: float = 0.0):
         """Starts background loop to update 15m trend bias every 5 minutes."""
         if self._running:
             return
         self._running = True
-        self._thread = threading.Thread(target=self._tracker_loop, daemon=True, name="MTFFilterLoop")
+        self._initial_delay = max(0.0, float(initial_delay))
+        self._thread = threading.Thread(target=self._tracker_loop, daemon=True, name=f"MTFFilter-{self.symbol}")
         self._thread.start()
-        logger.info(f"MTF 15m Filter background tracker started (every {self.refresh_interval}s).")
+        logger.info(f"MTF 15m Filter background tracker started for {self.symbol} (every {self.refresh_interval}s, delay {self._initial_delay:.1f}s).")
 
     def stop(self):
         self._running = False
@@ -87,11 +89,13 @@ class MultiTimeframeFilter:
         return self.get_bias()
 
     def _tracker_loop(self):
+        if self._initial_delay > 0:
+            time.sleep(self._initial_delay)
         while self._running:
             try:
                 self.update_bias_now()
             except Exception as e:
-                logger.warning(f"Error in MTF tracker loop: {e}")
+                logger.warning(f"Error in MTF tracker loop ({self.symbol}): {e}")
             time.sleep(self.refresh_interval)
 
     def _calculate_15m_bias(self) -> Optional[Dict[str, Any]]:
@@ -131,7 +135,8 @@ class MultiTimeframeFilter:
         }
 
         try:
-            resp = self.smart_api.getCandleData(params)
+            from angel_client import smartapi_get_candles
+            resp = smartapi_get_candles(self.smart_api, params, symbol=self.symbol, max_attempts=4)
             if not resp or resp.get("status") is not True:
                 return None
 

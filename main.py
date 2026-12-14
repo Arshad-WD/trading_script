@@ -379,22 +379,9 @@ def run_angel_live(with_btc: bool = False):
     _oc_thread = threading.Thread(target=_oc_sync_loop, daemon=True, name="OptionChainSync")
     _oc_thread.start()
 
-    # ── STEP 3: Multi-Timeframe (15M) Trend Filters ────────────────────────
-    mtfs = {}
-    for spec in angel_asset_specs:
-        key = spec["key"]
-        mtf = MultiTimeframeFilter(
-            smart_api=client.smart_api,
-            symbol=key,
-            token=config.ANGEL_TOKENS[spec["tok_key"]]["token"],
-            exchange=spec["exch"],
-        )
-        mtf.start_background_tracker()
-        mtfs[key] = mtf
-
     tick_recorder = TickRecorder()
 
-    # ── STEP 4: Calibrate FRVP & LVN Engines on Real Futures Volume ────────
+    # ── STEP 3: Calibrate FRVP & LVN Engines FIRST (serialized, no MTF contention) ─
     print("\n[FRVP] Calibrating Fixed Range Volume Profiles (NIFTY->09:21 | Others->09:15)...", flush=True)
     frvps = {}
     for spec in angel_asset_specs:
@@ -410,6 +397,19 @@ def run_angel_live(with_btc: bool = False):
         frvps[key] = eng
         print(eng.format_calibration_report(), flush=True)
         notifier.send_alert(f"VOLUME PROFILE BENCHMARK ({key})", eng.format_calibration_report())
+
+    # ── STEP 4: Multi-Timeframe (15M) Trend Filters (staggered startup) ────
+    mtfs = {}
+    for idx, spec in enumerate(angel_asset_specs):
+        key = spec["key"]
+        mtf = MultiTimeframeFilter(
+            smart_api=client.smart_api,
+            symbol=key,
+            token=config.ANGEL_TOKENS[spec["tok_key"]]["token"],
+            exchange=spec["exch"],
+        )
+        mtf.start_background_tracker(initial_delay=2.0 + idx * 1.5)
+        mtfs[key] = mtf
 
     # Background auto-recalibration: NIFTY 09:21 IST | All other Angel Futures 09:15 IST
     def _frvp_recal_loop():

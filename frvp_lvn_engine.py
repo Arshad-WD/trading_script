@@ -1506,22 +1506,12 @@ def fetch_and_calibrate_smartapi(
         "todate": now.strftime("%Y-%m-%d %H:%M")
     }
 
-    import time as _time
+    from angel_client import smartapi_get_candles
+
     raw_candles = []
-    for attempt in range(3):
-        try:
-            if attempt > 0:
-                _time.sleep(1.2 * attempt)
-            else:
-                _time.sleep(0.4)
-            resp = smart_api.getCandleData(params) if smart_api else None
-            raw_candles = resp.get("data", []) if (resp and resp.get("status") is True) else []
-            if len(raw_candles) >= 15:
-                break
-        except Exception as e:
-            logger.warning(f"SmartAPI getCandleData error for {symbol} (attempt {attempt+1}/3): {e}")
-            if "exceeding access rate" not in str(e).lower():
-                break
+    if smart_api:
+        resp = smartapi_get_candles(smart_api, params, symbol=symbol, max_attempts=5)
+        raw_candles = resp.get("data", []) if (isinstance(resp, dict) and resp.get("status") is True) else []
 
     try:
         if len(raw_candles) >= 15:

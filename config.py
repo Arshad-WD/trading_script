@@ -17,6 +17,7 @@ DHAN_ACCESS_TOKEN = os.getenv("DHAN_ACCESS_TOKEN", "")
 # Telegram Alerts Configuration
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+TELEGRAM_API_BASE = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
 
 # Whale & Iceberg detection thresholds
 WHALE_VOLUME_THRESHOLD = int(os.getenv("WHALE_VOLUME_THRESHOLD", 50000))

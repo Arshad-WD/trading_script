@@ -11,6 +11,71 @@ logger = logging.getLogger("AngelClient")
 # Re-authenticate every 7 hours (JWT expires at ~8h; refresh a bit early)
 JWT_REFRESH_INTERVAL_SECONDS = 7 * 3600
 
+# Shared SmartAPI historical candle rate limiter (prevents startup/MTF 429 bursts)
+_CANDLE_LOCK = threading.Lock()
+_LAST_CANDLE_CALL_TS = 0.0
+_CANDLE_MIN_INTERVAL_SEC = 0.65
+
+
+def smartapi_get_candles(
+    smart_api,
+    params: dict,
+    symbol: str = "",
+    max_attempts: int = 5,
+    min_interval: float = _CANDLE_MIN_INTERVAL_SEC,
+):
+    """
+    Thread-safe, rate-limited wrapper around SmartAPI getCandleData().
+    Serializes request spacing across FRVP calibration & MTF background threads
+    and backs off cleanly on 'exceeding access rate' or transient errors.
+    """
+    global _LAST_CANDLE_CALL_TS
+    if not smart_api:
+        return None
+
+    label = symbol or params.get("symboltoken", "UNKNOWN")
+    for attempt in range(max_attempts):
+        with _CANDLE_LOCK:
+            now_m = time.monotonic()
+            wait_s = _LAST_CANDLE_CALL_TS + min_interval - now_m
+            if wait_s > 0:
+                time.sleep(wait_s)
+            _LAST_CANDLE_CALL_TS = time.monotonic()
+
+        try:
+            resp = smart_api.getCandleData(params)
+            if isinstance(resp, dict) and resp.get("status") is True:
+                return resp
+            msg = str((resp or {}).get("message", "")).lower()
+            if "exceeding access rate" in msg or "rate" in msg:
+                backoff = min(6.0, 1.2 * (attempt + 1))
+                with _CANDLE_LOCK:
+                    _LAST_CANDLE_CALL_TS = max(_LAST_CANDLE_CALL_TS, time.monotonic() + backoff)
+                logger.warning(
+                    f"SmartAPI getCandleData rate-limited for {label} "
+                    f"(attempt {attempt + 1}/{max_attempts}), retrying in {backoff:.1f}s."
+                )
+                continue
+            return resp
+        except Exception as e:
+            err_l = str(e).lower()
+            is_rate = ("exceeding access rate" in err_l) or ("access denied" in err_l)
+            backoff = min(6.0, 1.2 * (attempt + 1))
+            if attempt + 1 < max_attempts and (is_rate or "json" in err_l or "timeout" in err_l or "connection" in err_l):
+                with _CANDLE_LOCK:
+                    _LAST_CANDLE_CALL_TS = max(_LAST_CANDLE_CALL_TS, time.monotonic() + backoff)
+                logger.warning(
+                    f"SmartAPI getCandleData error for {label} "
+                    f"(attempt {attempt + 1}/{max_attempts}): {e} — backing off {backoff:.1f}s."
+                )
+                continue
+            logger.warning(
+                f"SmartAPI getCandleData error for {label} "
+                f"(attempt {attempt + 1}/{max_attempts}): {e}"
+            )
+            return None
+    return None
+
 
 class AngelClientManager:
     """
